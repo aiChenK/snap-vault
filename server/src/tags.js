@@ -49,4 +49,4 @@ function readReport(body, plugins) {
   return { category: plugin.category, auto };
 }
 
-module.exports = { tagText, galleryTags, readFilters, readReport };
+module.exports = { tagText, effectiveValue, galleryTags, readFilters, readReport };

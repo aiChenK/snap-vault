@@ -6,6 +6,10 @@ const { sanitizeMachine, safeResolve } = require('../files');
 
 const router = express.Router();
 
+function imageNotFound(res) {
+  return res.set('X-SnapVault-Error', 'IMAGE_NOT_FOUND').status(404).send('Image Not Found');
+}
+
 /**
  * 分发原图 /img/:machine/*
  */
@@ -17,13 +21,15 @@ router.get('/img/:machine/*', (req, res, next) => {
 
     const filePath = safeResolve(config.uploadsDir, path.join(machine, subPath));
     if (!fs.existsSync(filePath)) {
-      return res.status(404).send('Image Not Found');
+      return imageNotFound(res);
     }
 
-    // 设置一年的强缓存（因为 key / path 包含唯一时间戳且内容不可变）
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     res.setHeader('Content-Type', 'image/jpeg');
-    res.sendFile(filePath);
+    res.sendFile(filePath, { cacheControl: false }, err => {
+      if (!err || err.code === 'ECONNABORTED') return;
+      if (err.status === 404 && !res.headersSent) return imageNotFound(res);
+      next(err);
+    });
   } catch (err) {
     next(err);
   }
@@ -41,17 +47,15 @@ router.get('/thumb/:machine/*', (req, res, next) => {
 
     const thumbPath = safeResolve(config.thumbsDir, path.join(machine, subPath));
     if (fs.existsSync(thumbPath)) {
-      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
       res.setHeader('Content-Type', 'image/jpeg');
-      return res.sendFile(thumbPath);
+      return res.sendFile(thumbPath, { cacheControl: false });
     }
 
     // 回退到原图
     const origPath = safeResolve(config.uploadsDir, path.join(machine, subPath));
     if (fs.existsSync(origPath)) {
-      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
       res.setHeader('Content-Type', 'image/jpeg');
-      return res.sendFile(origPath);
+      return res.sendFile(origPath, { cacheControl: false });
     }
 
     res.status(404).send('Thumbnail Not Found');
@@ -75,7 +79,7 @@ router.get('/download/:machine/*', (req, res, next) => {
     }
 
     const filename = path.basename(filePath);
-    res.download(filePath, filename);
+    res.download(filePath, filename, { cacheControl: false });
   } catch (err) {
     next(err);
   }

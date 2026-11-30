@@ -42,11 +42,15 @@ function sanitizeKey(key) {
  * 根据 Unix 秒级时间戳返回 YYYY/MM/DD 路径层级
  */
 function getDatePath(timestampSeconds) {
-  const date = timestampSeconds ? new Date(timestampSeconds * 1000) : new Date();
+  const date = new Date(timestampSeconds * 1000);
   const year = String(date.getFullYear());
   const month = String(date.getMonth() + 1).padStart(2, '0');
   const day = String(date.getDate()).padStart(2, '0');
   return { year, month, day, relPath: path.join(year, month, day) };
+}
+
+function isUnixSecond(value) {
+  return Number.isSafeInteger(value) && Math.abs(value) <= 8640000000000;
 }
 
 /**
@@ -90,6 +94,7 @@ module.exports = {
   sanitizeMachine,
   sanitizeKey,
   getDatePath,
+  isUnixSecond,
   ensureDir,
   atomicWriteFile,
   safeResolve,

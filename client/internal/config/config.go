@@ -70,7 +70,7 @@ func LoadConfig() (*Config, error) {
 		configPathFlag  string
 	)
 
-	flag.StringVar(&serverFlag, "server", "", "服务端 API 地址 (例如 http://127.0.0.1:3000)")
+	flag.StringVar(&serverFlag, "server", "", "服务端 API 地址 (例如 https://gallery.example.com)")
 	flag.StringVar(&keyFlag, "key", "", "API 密钥 (X-API-Key)")
 	flag.StringVar(&machineFlag, "machine", "", "计算机名称 (机器隔离标识)")
 	flag.StringVar(&dirFlag, "dir", "", "本地截图目录路径")
@@ -81,6 +81,28 @@ func LoadConfig() (*Config, error) {
 	flag.StringVar(&configPathFlag, "config", DefaultConfigFileName, "配置文件路径")
 
 	flag.Parse()
+	applyFlags := func(cfg *Config) {
+		flag.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "server":
+				cfg.Server = serverFlag
+			case "key":
+				cfg.Key = keyFlag
+			case "machine":
+				cfg.Machine = machineFlag
+			case "dir":
+				cfg.Dir = dirFlag
+			case "workers":
+				cfg.Workers = workersFlag
+			case "dry-run":
+				cfg.DryRun = dryRunFlag
+			case "force-delete":
+				cfg.ForceDelete = forceDeleteFlag
+			case "thumb-level":
+				cfg.ThumbLevel = thumbLevelFlag
+			}
+		})
+	}
 
 	// 1. 尝试从配置文件加载
 	cfg := &Config{
@@ -108,30 +130,7 @@ func LoadConfig() (*Config, error) {
 	}
 
 	// 2. 覆盖 CLI 显式参数
-	if serverFlag != "" {
-		cfg.Server = serverFlag
-	}
-	if keyFlag != "" {
-		cfg.Key = keyFlag
-	}
-	if machineFlag != "" {
-		cfg.Machine = machineFlag
-	}
-	if dirFlag != "" {
-		cfg.Dir = dirFlag
-	}
-	if workersFlag > 0 {
-		cfg.Workers = workersFlag
-	}
-	if dryRunFlag {
-		cfg.DryRun = true
-	}
-	if forceDeleteFlag {
-		cfg.ForceDelete = true
-	}
-	if thumbLevelFlag != "" {
-		cfg.ThumbLevel = thumbLevelFlag
-	}
+	applyFlags(cfg)
 
 	// 3. 校验必填项，如果不满足且无配置文件，触发终端首次运行向导
 	if !configExists && (cfg.Server == "" || cfg.Key == "" || cfg.Machine == "" || cfg.Dir == "") {
@@ -139,25 +138,8 @@ func LoadConfig() (*Config, error) {
 		if err != nil {
 			return nil, err
 		}
-		// 合并 CLI 覆盖项
-		if serverFlag != "" {
-			newCfg.Server = serverFlag
-		}
-		if keyFlag != "" {
-			newCfg.Key = keyFlag
-		}
-		if machineFlag != "" {
-			newCfg.Machine = machineFlag
-		}
-		if dirFlag != "" {
-			newCfg.Dir = dirFlag
-		}
-		if thumbLevelFlag != "" {
-			newCfg.ThumbLevel = thumbLevelFlag
-		}
-		newCfg.DryRun = dryRunFlag
-		newCfg.ForceDelete = forceDeleteFlag
-		return newCfg, nil
+		cfg = newCfg
+		applyFlags(cfg)
 	}
 
 	// 规范化路径与配置
@@ -199,7 +181,7 @@ func RunOnboardingWizard(savePath string) (*Config, error) {
 	// 1. 服务端地址
 	var server string
 	for {
-		fmt.Print("1. 请输入服务端 API 地址 (例如 http://192.168.1.100:3000): ")
+		fmt.Print("1. 请输入服务端 API 地址 (例如 https://gallery.example.com): ")
 		input, _ := reader.ReadString('\n')
 		input = strings.TrimSpace(input)
 		input = strings.TrimRight(input, "/")

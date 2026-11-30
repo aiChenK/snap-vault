@@ -1,22 +1,13 @@
 const { readFilters } = require('../tags');
 const express = require('express');
-const multer = require('multer');
-const path = require('path');
-const fs = require('fs');
-const config = require('../config');
-const { sanitizeMachine, sanitizeKey, getDatePath, ensureDir, atomicWriteFile } = require('../files');
+const { ApiError } = require('../errors');
+const { sanitizeMachine, sanitizeKey, getDatePath, isUnixSecond } = require('../files');
 const manifestManager = require('../manifest');
 const cleaner = require('../cleaner');
+const { queryItems } = require('../gallery');
+const { withUpload } = require('../upload');
 
 const router = express.Router();
-
-// 内存暂存上传文件，直接转存至目标原子位置
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: {
-    fileSize: config.maxFileSize,
-  },
-});
 
 /**
  * POST /api/check - 轻量探测接口 (Fast-Path 核心基础)
@@ -41,8 +32,22 @@ router.get('/manifest', async (req, res, next) => {
   try {
     const machine = sanitizeMachine(req.query.machine);
     const data = await manifestManager.getManifest(machine);
+    if (!isUnixSecond(data.latestMtime)) data.latestMtime = 0;
+    if (!isUnixSecond(data.oldestMtime)) data.oldestMtime = 0;
     // 标签只用于画廊，桌面端对齐文件时无需传输。
-    for (const item of Object.values(data.items)) delete item.tags;
+    for (const [key, item] of Object.entries(data.items)) {
+      if (!item) {
+        delete data.items[key];
+        continue;
+      }
+      delete item.tags;
+      delete item.trashPath;
+      delete item.trashThumbPath;
+      if (item.origName != null && typeof item.origName !== 'string') item.origName = item.key;
+      if (!isUnixSecond(item.mtime)) delete item.mtime;
+      if (!isUnixSecond(item.origMtime)) delete item.origMtime;
+      if (!Number.isSafeInteger(item.origSize)) delete item.origSize;
+    }
     res.json({
       success: true,
       ...data,
@@ -72,97 +77,57 @@ router.get('/machines', async (req, res, next) => {
  * 字段: machine, key, origName, origSize, origMtime
  * 文件: file (原图), thumb (缩略图)
  */
-router.post(
-  '/upload',
-  upload.fields([
-    { name: 'file', maxCount: 1 },
-    { name: 'thumb', maxCount: 1 },
-  ]),
-  async (req, res, next) => {
-    try {
-      const machine = sanitizeMachine(req.body.machine);
-      const key = sanitizeKey(req.body.key);
-      const origName = req.body.origName || key;
-      const origSize = parseInt(req.body.origSize || '0', 10);
-      const origMtime = parseInt(req.body.origMtime || `${Math.floor(Date.now() / 1000)}`, 10);
+router.post('/upload', withUpload(async (req, res) => {
+  const machine = sanitizeMachine(req.body.machine);
+  const key = sanitizeKey(req.body.key);
+  const origName = req.body.origName ?? key;
+  if (typeof origName !== 'string' || !origName.trim()) throw new ApiError(400, 'Invalid origName');
+  const origSize = readInteger(req.body.origSize, 'origSize', 0);
+  const origMtime = readInteger(req.body.origMtime, 'origMtime', Math.floor(Date.now() / 1000));
+  if (origSize < 0) throw new ApiError(400, 'Invalid origSize');
+  if (!isUnixSecond(origMtime)) throw new ApiError(400, 'Invalid origMtime');
 
-      const fileObj = req.files && req.files.file ? req.files.file[0] : null;
-      const thumbObj = req.files && req.files.thumb ? req.files.thumb[0] : null;
+  const fileObj = req.files && req.files.file ? req.files.file[0] : null;
+  const thumbObj = req.files && req.files.thumb ? req.files.thumb[0] : null;
 
-      if (!fileObj) {
-        return res.status(400).json({ success: false, error: 'Missing main image file (field: file)' });
-      }
-
-      // 计算保存路径
-      const datePath = getDatePath(origMtime);
-      const fileRelPath = path.join('uploads', machine, datePath.relPath, key);
-      const fileAbsPath = path.join(config.dataDir, fileRelPath);
-
-      await atomicWriteFile(fileAbsPath, fileObj.buffer);
-
-      let thumbRelPath = null;
-      let thumbSize = 0;
-      if (thumbObj) {
-        thumbRelPath = path.join('thumbs', machine, datePath.relPath, key);
-        const thumbAbsPath = path.join(config.dataDir, thumbRelPath);
-        await atomicWriteFile(thumbAbsPath, thumbObj.buffer);
-        thumbSize = thumbObj.size;
-      }
-
-      const item = {
-        key,
-        origName,
-        origSize,
-        origMtime,
-        mtime: origMtime,
-        size: fileObj.size,
-        thumbSize,
-        path: fileRelPath.split(path.sep).join('/'),
-        thumbPath: thumbRelPath ? thumbRelPath.split(path.sep).join('/') : null,
-        uploadedAt: Math.floor(Date.now() / 1000),
-        deletedAt: null,
-      };
-
-      await manifestManager.addOrUpdateItem(machine, item);
-
-      res.json({
-        success: true,
-        machine,
-        key,
-        item,
-      });
-    } catch (err) {
-      next(err);
-    }
+  if (!fileObj) {
+    return res.status(400).json({ success: false, error: 'Missing main image file (field: file)' });
   }
-);
 
-/**
- * 移动软删除文件至回收站目录 /data/trash/{machine}/{YYYYMMDD}/{key}
- */
-async function moveItemToTrash(machine, key, item) {
-  try {
-    const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const trashDir = path.join(config.trashDir, machine, today);
-    await ensureDir(trashDir);
+  const datePath = getDatePath(origMtime);
+  const relative = `${machine}/${datePath.year}/${datePath.month}/${datePath.day}/${key}`;
 
-    if (item.path) {
-      const srcPath = path.join(config.dataDir, item.path);
-      const dstPath = path.join(trashDir, key);
-      if (fs.existsSync(srcPath)) {
-        await fs.promises.rename(srcPath, dstPath);
-      }
-    }
-    if (item.thumbPath) {
-      const srcThumb = path.join(config.dataDir, item.thumbPath);
-      const dstThumb = path.join(trashDir, `thumb_${key}`);
-      if (fs.existsSync(srcThumb)) {
-        await fs.promises.rename(srcThumb, dstThumb);
-      }
-    }
-  } catch (moveErr) {
-    console.warn(`[Trash] Soft delete move failed for ${machine}/${key}:`, moveErr.message);
+  const item = {
+    key,
+    origName,
+    origSize,
+    origMtime,
+    mtime: origMtime,
+    size: fileObj.size,
+    thumbSize: thumbObj?.size || 0,
+    path: `uploads/${relative}`,
+    thumbPath: thumbObj ? `thumbs/${relative}` : null,
+    uploadedAt: Math.floor(Date.now() / 1000),
+    deletedAt: null,
+  };
+  if (req.body.origMtime === undefined) item.versionUnknown = true;
+
+  await manifestManager.addOrUpdateItem(machine, item, fileObj.buffer, thumbObj?.buffer);
+
+  res.json({
+    success: true,
+    machine,
+    key,
+    item,
+  });
+}));
+
+function readInteger(value, name, fallback) {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'string' || !/^[-+]?\d+$/.test(value) || !Number.isSafeInteger(Number(value))) {
+    throw new ApiError(400, `Invalid ${name}`);
   }
+  return Number(value);
 }
 
 /**
@@ -173,12 +138,11 @@ router.delete('/file', async (req, res, next) => {
     const machine = sanitizeMachine(req.body.machine || req.query.machine);
     const key = sanitizeKey(req.body.key || req.query.key);
 
-    const result = await manifestManager.markDeleted(machine, key);
-    if (!result.found) {
+    const { failed, skipped } = await manifestManager.markDeletedBatch(machine, [key]);
+    if (failed.length) throw new ApiError(failed[0].status, failed[0].error);
+    if (skipped[0]?.reason === 'missing') {
       return res.status(404).json({ success: false, error: 'File key not found in manifest' });
     }
-
-    await moveItemToTrash(machine, key, result.item);
 
     res.json({
       success: true,
@@ -226,23 +190,30 @@ async function handleBatchDelete(req, res, next) {
       return res.status(400).json({ success: false, error: 'No valid items provided for deletion' });
     }
 
-    let totalDeleted = 0;
-    const deletedList = [];
+    const deleted = [];
+    const skipped = [];
+    const failed = [];
 
     for (const [machine, keysSet] of grouped.entries()) {
-      const keys = Array.from(keysSet);
-      const { deletedItems } = await manifestManager.markDeletedBatch(machine, keys);
-      for (const item of deletedItems) {
-        await moveItemToTrash(machine, item.key, item);
-        deletedList.push({ machine, key: item.key });
+      const keys = [...keysSet];
+      try {
+        const result = await manifestManager.markDeletedBatch(machine, keys);
+        deleted.push(...result.deleted.map(key => ({ machine, key })));
+        skipped.push(...result.skipped.map(item => ({ machine, ...item })));
+        failed.push(...result.failed.map(item => ({ machine, ...item })));
+      } catch (err) {
+        console.error(`[Delete] ${machine}:`, err.message);
+        failed.push(...keys.map(key => ({ machine, key, status: 500, error: 'Storage operation failed' })));
       }
-      totalDeleted += deletedItems.length;
     }
 
-    res.json({
-      success: true,
-      count: totalDeleted,
-      deleted: deletedList,
+    res.status(operationStatus(failed)).json({
+      success: !failed.length,
+      count: deleted.length,
+      deleted,
+      skipped,
+      failed,
+      ...(failed.length ? { error: 'Some files could not be deleted' } : {}),
     });
   } catch (err) {
     next(err);
@@ -267,8 +238,9 @@ router.delete('/machine', async (req, res, next) => {
     const machine = sanitizeMachine(rawMachine);
     const result = await cleaner.cleanMachineData(machine, { dryRun });
 
-    res.json({
-      success: true,
+    res.status(result.failed?.length ? 500 : 200).json({
+      success: !result.failed?.length,
+      ...(result.failed?.length ? { error: 'Machine cleanup incomplete' } : {}),
       ...result,
     });
   } catch (err) {
@@ -284,70 +256,92 @@ router.delete('/machine', async (req, res, next) => {
 router.post('/tombstones/ack', async (req, res, next) => {
   try {
     const machine = sanitizeMachine(req.body.machine);
-    const rawKeys = Array.isArray(req.body.keys) ? req.body.keys : [];
-
-    const keys = [
-      ...new Set(
-        rawKeys
-          .filter((k) => typeof k === 'string' && k)
-          .map((k) => {
-            try {
-              return sanitizeKey(k);
-            } catch (_) {
-              return null;
-            }
-          })
-          .filter(Boolean)
-      ),
-    ];
-
-    const { purged } = await manifestManager.purgeTombstones(machine, keys);
-
-    // 清理回收站中的对应文件: trash/{machine}/{删除日期}/{key} 与 thumb_{key}
-    let trashCleaned = 0;
-    for (const item of purged) {
-      const day = new Date(item.deletedAt * 1000).toISOString().slice(0, 10).replace(/-/g, '');
-      const trashDir = path.join(config.trashDir, machine, day);
-      const targets = [path.join(trashDir, item.key), path.join(trashDir, `thumb_${item.key}`)];
-      for (const target of targets) {
-        try {
-          await fs.promises.unlink(target);
-          trashCleaned++;
-        } catch (_) {
-          // 回收站文件不存在时忽略
-        }
-      }
-    }
-
-    res.json({
-      success: true,
+    const requests = readAckRequests(req.body);
+    const { purgedKeys, trashCleaned, failed } = await manifestManager.purgeTombstones(machine, requests);
+    res.status(operationStatus(failed)).json({
+      success: !failed.length,
       machine,
-      purged: purged.length,
+      purged: purgedKeys.length,
+      purgedKeys,
       trashCleaned,
+      failed,
+      ...(failed.length ? { error: 'Some tombstones could not be confirmed' } : {}),
     });
   } catch (err) {
     next(err);
   }
 });
 
+function readAckRequests(body) {
+  const requests = new Map();
+  if (body.tombstones !== undefined) {
+    if (!Array.isArray(body.tombstones)) throw new ApiError(400, 'Invalid tombstones');
+    for (const request of body.tombstones) {
+      if (!request || !isUnixSecond(request.deletedAt) || !request.deletedAt
+        || (request.deletionId !== undefined && typeof request.deletionId !== 'string')
+        || (request.origMtime !== undefined && !isUnixSecond(request.origMtime))
+        || (request.origSize !== undefined && (!Number.isSafeInteger(request.origSize) || request.origSize <= 0))) {
+        throw new ApiError(400, 'Invalid tombstone reference');
+      }
+      const key = sanitizeKey(request.key);
+      requests.set(key, { ...request, key });
+    }
+  } else if (Array.isArray(body.keys)) {
+    for (const raw of body.keys) {
+      try {
+        const key = sanitizeKey(raw);
+        requests.set(key, { key });
+      } catch (_) {
+        // 旧客户端可提交不存在或无效的 Key。
+      }
+    }
+  }
+  return [...requests.values()];
+}
+
+function operationStatus(failed) {
+  if (!failed.length) return 200;
+  return failed.some(item => item.status === 500) ? 500 : 409;
+}
+
 /**
  * GET /api/list - 分页查询接口 (供画廊展示)
  */
 router.get('/list', async (req, res, next) => {
   try {
-    const { machine, date, startDate, endDate, sort, page, cursor, limit } = req.query;
+    const { machine, date, startDate, endDate, sort, page, cursor, cursorVersion, limit } = req.query;
     const cleanMachine = machine ? sanitizeMachine(machine) : null;
-    const parsedLimit = Math.min(Math.max(parseInt(limit || '50', 10), 1), 200);
+    const requestedLimit = parseInt(limit || '50', 10);
+    if (Number.isNaN(requestedLimit)) throw new ApiError(400, 'Invalid limit');
+    const startMtime = readInteger(req.query.startMtime, 'startMtime');
+    const endMtime = readInteger(req.query.endMtime, 'endMtime');
+    if ((startMtime !== undefined || endMtime !== undefined) && [date, startDate, endDate].some(value => value !== undefined)) {
+      throw new ApiError(400, 'Use either Unix timestamp boundaries or UTC date parameters');
+    }
+    if ((startMtime !== undefined && !isUnixSecond(startMtime))
+      || (endMtime !== undefined && !isUnixSecond(endMtime)) || startMtime > endMtime) {
+      throw new ApiError(400, 'Invalid Unix timestamp range');
+    }
+    if (cursorVersion !== undefined && cursorVersion !== '1' && cursorVersion !== '2') {
+      throw new ApiError(400, 'Unsupported cursorVersion');
+    }
+    if (cursorVersion === '2' && page !== undefined) throw new ApiError(400, 'Use either cursorVersion=2 or page');
+    if (cursorVersion !== '2' && typeof cursor === 'string' && cursor.startsWith('v2.')) {
+      throw new ApiError(400, 'Set cursorVersion=2 for this cursor');
+    }
 
-    const result = await manifestManager.queryItems({
+    const result = await queryItems({
       machine: cleanMachine,
       date,
       startDate,
       endDate,
+      startMtime,
+      endMtime,
       sort,
       page,
       cursor,
-      limit: parsedLimit,
+      cursorVersion,
+      limit: Math.min(Math.max(requestedLimit, 1), 200),
       filters: readFilters(req.query.tags),
     });
 
@@ -355,6 +349,14 @@ router.get('/list', async (req, res, next) => {
       success: true,
       ...result,
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/tag-categories', async (req, res, next) => {
+  try {
+    res.json({ success: true, ...await queryItems({ categoriesOnly: true }) });
   } catch (err) {
     next(err);
   }

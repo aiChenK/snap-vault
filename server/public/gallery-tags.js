@@ -1,6 +1,6 @@
 'use strict';
 
-function createGalleryTags({ apiFetch, selected, reload, filterChanged, toast }) {
+function createGalleryTags({ apiFetch, fetchMedia, selected, reload, filterChanged, toast }) {
   const byId = id => document.getElementById(id);
   const clearFiltersButton = byId('clearTagFiltersBtn');
   const storageKey = 'snapvault_tag_filter_categories';
@@ -202,9 +202,9 @@ function createGalleryTags({ apiFetch, selected, reload, filterChanged, toast })
     trigger.textContent = '读取标签…';
     try {
       // 管理列表使用整个图库的类别，选项值仍跟随当前设备和日期范围。
-      const { tagFacets } = await apiFetch('/api/list?limit=1');
-      const categories = new Set([...tagFacets.map(f => f.category), ...filterCategories]);
-      const options = [...categories].map(category => {
+      const { categories } = await apiFetch('/api/tag-categories');
+      const names = new Set([...categories, ...filterCategories]);
+      const options = [...names].map(category => {
         const label = document.createElement('label');
         const checkbox = document.createElement('input');
         checkbox.type = 'checkbox';
@@ -313,11 +313,22 @@ function createGalleryTags({ apiFetch, selected, reload, filterChanged, toast })
   }
 
   async function recognize(analyze, item) {
-    const path = item.path.split('/').slice(2).map(encodeURIComponent).join('/');
-    const key = localStorage.getItem('snapvault_api_key') || '';
-    const res = await fetch(`/img/${item.machine}/${path}`, { headers: { 'X-API-Key': key } });
-    if (!res.ok) throw new Error(`读取截图失败 HTTP ${res.status}`);
-    return analyze(await res.blob());
+    let blob;
+    try {
+      blob = await fetchMedia(item, 'img');
+    } catch (err) {
+      if (err.status === 401 || err.status === 404) throw err;
+      return recognitionFailure(err);
+    }
+    try {
+      return await analyze(blob);
+    } catch (err) {
+      return recognitionFailure(err);
+    }
+  }
+
+  function recognitionFailure(err) {
+    return { status: 'err', error: String(err?.message || err).slice(0, 500) };
   }
 
   function openBatch(plugin) {
@@ -369,8 +380,8 @@ function createGalleryTags({ apiFetch, selected, reload, filterChanged, toast })
       progress.textContent = '正在加载识别插件…';
       progressBar.removeAttribute('value');
       progressBar.hidden = false;
-      const counts = { ok: 0, low_conf: 0, no_match: 0, err: 0 };
-      let completed = 0;
+      const counts = { ok: 0, low_conf: 0, no_match: 0, err: 0, skipped: 0 };
+      let savedCount = 0;
       try {
         const { analyze, prepare } = await import(plugin.entry + '?v=' + plugin.version);
         if (typeof analyze !== 'function') throw new Error('插件缺少 analyze 导出');
@@ -379,27 +390,28 @@ function createGalleryTags({ apiFetch, selected, reload, filterChanged, toast })
         }
         progressBar.max = targets.length;
         progressBar.value = 0;
-        for (const item of targets) {
+        for (const [index, item] of targets.entries()) {
           if (stop) break;
-          progress.textContent = `正在识别第 ${completed + 1} 张，共 ${targets.length} 张`;
+          progress.textContent = `正在识别第 ${index + 1} 张，共 ${targets.length} 张`;
           currentFile.textContent = item.origName || item.key;
           currentFile.hidden = false;
-          let result;
           try {
-            result = await recognize(analyze, item);
+            const result = await recognize(analyze, item);
+            const saved = await apiFetch('/api/tags/report', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ...result, machine: item.machine, key: item.key, plugin: plugin.id, version: plugin.version }),
+            });
+            item.tags = saved.tags;
+            counts[result.status]++;
+            savedCount++;
           } catch (err) {
-            result = { status: 'err', error: String(err.message || err).slice(0, 500) };
+            if (err.status !== 404 || err.code !== 'IMAGE_NOT_FOUND') throw err;
+            counts.skipped++;
           }
-          const saved = await apiFetch('/api/tags/report', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...result, machine: item.machine, key: item.key, plugin: plugin.id, version: plugin.version }),
-          });
-          item.tags = saved.tags;
-          counts[result.status]++;
-          completed++;
-          progressBar.value = completed;
+          progressBar.value = index + 1;
         }
-        const summary = `已处理 ${completed} 张。已识别 ${counts.ok}，待确认 ${counts.low_conf}，未匹配 ${counts.no_match}，失败 ${counts.err}。`;
+        const completed = savedCount + counts.skipped;
+        const summary = `已处理 ${completed} 张。已识别 ${counts.ok}，待确认 ${counts.low_conf}，未匹配 ${counts.no_match}，失败 ${counts.err}，跳过 ${counts.skipped}。`;
         if (completed === targets.length) {
           dialog.close();
           toast(summary, counts.err ? 'error' : 'ok');
@@ -407,13 +419,13 @@ function createGalleryTags({ apiFetch, selected, reload, filterChanged, toast })
           progress.textContent = `已停止。${summary}`;
         }
       } catch (err) {
-        progress.textContent = `已保存 ${completed} 张。识别中断：${err.message}`;
+        progress.textContent = `已保存 ${savedCount} 张，跳过 ${counts.skipped} 张。识别中断：${err.message}`;
       } finally {
         running = false;
         progressBar.hidden = true;
         currentFile.hidden = true;
         close.textContent = '关闭';
-        if (completed) await reload();
+        if (savedCount || counts.skipped) await reload();
       }
     };
     showPlan();

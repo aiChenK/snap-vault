@@ -2,12 +2,21 @@ const express = require('express');
 const path = require('path');
 const { rateLimit } = require('express-rate-limit');
 const config = require('./config');
+const { ApiError } = require('./errors');
 const { ensureDir } = require('./files');
-const authMiddleware = require('./auth');
+const createAuthMiddleware = require('./auth');
 const apiRoutes = require('./routes/api');
 const { mountPlugins } = require('./plugins');
 const tagRoutes = require('./routes/tags');
 const webRoutes = require('./routes/web');
+
+const mediaPaths = ['/img', '/thumb', '/download'];
+const limiterOptions = {
+  windowMs: 15 * 60 * 1000,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { success: false, error: 'Too many requests, please try again later' },
+};
 
 async function startServer() {
   // 确保所有基础数据目录存在
@@ -19,6 +28,7 @@ async function startServer() {
   ]);
 
   const app = express();
+  if (config.trustedProxies.length) app.set('trust proxy', config.trustedProxies);
 
   // 跨域支持 (CORS)
   app.use((req, res, next) => {
@@ -32,49 +42,45 @@ async function startServer() {
     next();
   });
 
-  // 解析基础 Body
-  app.use(express.json({ limit: '10mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '10mb' }));
-
   // 健康检查接口 (免鉴权)
   app.get('/health', (req, res) => {
     res.json({ status: 'ok', time: new Date().toISOString() });
   });
+
+  const auth = createAuthMiddleware(rateLimit({ ...limiterOptions, limit: 30 }));
+  app.use([...mediaPaths, '/api'], (req, res, next) => {
+    res.setHeader('Cache-Control', 'private, no-store');
+    next();
+  });
+  app.use(mediaPaths, auth);
+  app.use(webRoutes);
 
   // 静态 Web 画廊资源 (无需鉴权即可加载静态页面，API 请求由页面端携带 Key)
   const publicDir = path.join(__dirname, '../public');
   app.use(express.static(publicDir));
   app.locals.plugins = await mountPlugins(app);
 
-  // 图片分发与下载路由 (支持 Header 或 Query key 鉴权)
-  app.use('/', authMiddleware, webRoutes);
-
-  // REST API 限流: 抑制公网暴力猜测 API Key (画廊一次翻页仅 2~3 个 /api 请求, 阈值足够宽松)
-  const apiLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    limit: 600,
-    standardHeaders: 'draft-7',
-    legacyHeaders: false,
-    message: { success: false, error: 'Too many requests, please try again later' },
-  });
-
-  // REST API 路由 (严格鉴权)
-  app.use('/api', apiLimiter, authMiddleware, apiRoutes, tagRoutes);
+  const apiLimiter = rateLimit({ ...limiterOptions, limit: 600 });
+  const uploadLimiter = rateLimit({ ...limiterOptions, limit: 10_000 });
+  app.use('/api', auth, (req, res, next) => {
+    const isUpload = req.method === 'POST' && /^\/upload\/?$/i.test(req.path);
+    return (isUpload ? uploadLimiter : apiLimiter)(req, res, next);
+  }, express.json({ limit: '10mb' }), express.urlencoded({ extended: true, limit: '10mb' }), apiRoutes, tagRoutes);
 
   // 统一错误处理: 校验类错误应抛出携带 status 的 ApiError; 5xx 不向客户端泄露内部错误详情
   app.use((err, req, res, next) => {
-    // multer 上传超限属于客户端错误, 显式映射 413
-    const statusCode = err.status
-      || (err.name === 'MulterError' && err.code === 'LIMIT_FILE_SIZE' ? 413 : 0)
-      || 500;
-    if (statusCode >= 500) {
-      console.error(`[Error] ${req.method} ${req.url}:`, err.message);
-    } else {
-      console.warn(`[Client Error] ${req.method} ${req.url}: ${err.message}`);
-    }
+    const uploadStatus = err.name === 'MulterError'
+      ? (/^LIMIT_(?!UNEXPECTED_FILE)/.test(err.code) ? 413 : 400) : 0;
+    const statusCode = err.status || uploadStatus || 500;
+    const pathname = req.originalUrl.split('?')[0];
+    if (statusCode >= 500) console.error(`[Error] ${req.method} ${pathname}:`, err.message);
+    else console.warn(`[Client Error] ${req.method} ${pathname}: HTTP ${statusCode}`);
+    if (res.headersSent) return next(err);
+    res.setHeader('Cache-Control', 'private, no-store');
     res.status(statusCode).json({
       success: false,
       error: statusCode >= 500 ? 'Internal Server Error' : (err.message || 'Internal Server Error'),
+      ...(err instanceof ApiError && statusCode < 500 && err.code ? { code: err.code } : {}),
     });
   });
 

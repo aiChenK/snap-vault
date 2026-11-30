@@ -7,6 +7,7 @@ param (
 )
 
 $ErrorActionPreference = "Stop"
+$PSNativeCommandUseErrorActionPreference = $false
 
 Write-Host "==================================================" -ForegroundColor Cyan
 Write-Host "  SnapVault 客户端编译发布打包脚本 ($Version)     " -ForegroundColor Cyan
@@ -29,20 +30,30 @@ $targets = @(
     @{ GOOS = "darwin";  GOARCH = "arm64"; Ext = "" }
 )
 
-foreach ($t in $targets) {
-    $name = "snap-vault-$fileVersion-$($t.GOOS)-$($t.GOARCH)$($t.Ext)"
-    Write-Host "-> 正在编译 $($t.GOOS) ($($t.GOARCH))..." -ForegroundColor Yellow
-    $env:GOOS = $t.GOOS
-    $env:GOARCH = $t.GOARCH
-    $env:CGO_ENABLED = "0"
-    go build -ldflags $ldflags -o "$OutputDir/$name" ./cmd/snap-vault
+$previousGOOS = $env:GOOS
+$previousGOARCH = $env:GOARCH
+$previousCGO = $env:CGO_ENABLED
+$outputs = @()
+try {
+    foreach ($t in $targets) {
+        $target = "$($t.GOOS)-$($t.GOARCH)"
+        $output = Join-Path $OutputDir "snap-vault-$fileVersion-$target$($t.Ext)"
+        Write-Host "-> 正在编译 $target..." -ForegroundColor Yellow
+        $env:GOOS = $t.GOOS
+        $env:GOARCH = $t.GOARCH
+        $env:CGO_ENABLED = "0"
+        go build -ldflags $ldflags -o $output ./cmd/snap-vault
+        if ($LASTEXITCODE -ne 0) {
+            throw "编译 $target 失败，go build 退出码 $LASTEXITCODE"
+        }
+        $outputs += $output
+    }
+} finally {
+    $env:GOOS = $previousGOOS
+    $env:GOARCH = $previousGOARCH
+    $env:CGO_ENABLED = $previousCGO
 }
-
-# 清理环境变量，避免污染后续 go build 行为
-Remove-Item Env:\GOOS -ErrorAction SilentlyContinue
-Remove-Item Env:\GOARCH -ErrorAction SilentlyContinue
-Remove-Item Env:\CGO_ENABLED -ErrorAction SilentlyContinue
 
 Write-Host "--------------------------------------------------" -ForegroundColor Green
 Write-Host "✓ 编译全部成功！产物位于: $OutputDir" -ForegroundColor Green
-Get-ChildItem $OutputDir | Where-Object { $_.Name -like "snap-vault-*" } | Select-Object Name, Length | Format-Table -AutoSize
+Get-Item -LiteralPath $outputs | Select-Object Name, Length | Format-Table -AutoSize

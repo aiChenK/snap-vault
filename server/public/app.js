@@ -15,22 +15,22 @@
     totalPages: 1,
     items: [],
     machines: [],
-    selectedKeys: new Set(), // machine:key 唯一标识
-    selectedMap: new Map(),  // 跨页保留选中截图及其标签
+    selectedMap: new Map(), // 按 machine:key 跨页保留选中截图及其标签
     isLoading: false,
     activeLightboxIndex: -1,
     zoomLevel: 1,
   };
 
   const tags = createGalleryTags({
-    apiFetch, selected: state.selectedMap, reload: () => loadGallery(state.page),
+    apiFetch, fetchMedia, selected: state.selectedMap, reload: () => loadGallery(state.page),
     filterChanged: applyGalleryFilters, toast,
   });
+  const cardPreviews = createPreviewLoader();
+  const filmPreviews = createPreviewLoader();
+  const lightboxPreview = createPreviewLoader();
 
   // ===== DOM 引用 =====
   const el = {
-    consoleEl: document.querySelector('.console'),
-
     machineSelect: document.getElementById('machineSelect'),
     sortSelect: document.getElementById('sortSelect'),
     quickDates: document.getElementById('quickDates'),
@@ -94,7 +94,6 @@
 
     // 通用确认框 / Toast
     confirmModal: document.getElementById('confirmModal'),
-    cfEyebrow: document.getElementById('cfEyebrow'),
     cfTitle: document.getElementById('cfTitle'),
     cfDesc: document.getElementById('cfDesc'),
     cfOkBtn: document.getElementById('cfOkBtn'),
@@ -112,24 +111,16 @@
   }
 
   function formatTime(timestamp) {
-    if (!timestamp) return '';
+    if (timestamp == null) return '';
     const d = new Date(timestamp * 1000);
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   }
 
   // 卡片信息条空间紧张，省掉年份只留 月-日 时:分
   function formatTimeShort(timestamp) {
-    if (!timestamp) return '';
+    if (timestamp == null) return '';
     const d = new Date(timestamp * 1000);
     return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-  }
-
-  // 计数补零：0000 / 0128 —— 读数条要求等宽四位的仪器感
-  function pad4(n) {
-    return String(n).padStart(4, '0');
-  }
-  function pad2(n) {
-    return String(n).padStart(2, '0');
   }
 
   // HTML 转义: origName 等字段由客户端上传时自定义, 渲染前必须转义防止存储型 XSS
@@ -146,19 +137,79 @@
     return `${year}-${month}-${day}`;
   }
 
+  function localMidnightSeconds(day, followingDay = false) {
+    const [year, month, date] = day.split('-').map(Number);
+    const midnight = new Date(1970, 0, 1);
+    midnight.setFullYear(year, month - 1, date + Number(followingDay));
+    midnight.setHours(0, 0, 0, 0);
+    return midnight.getTime() / 1000;
+  }
+
   // 统一的缩略图 / 原图 / 下载 URL 构造
   function mediaUrl(item, kind) {
-    let subPath;
-    if (kind === 'thumb') {
-      subPath = item.thumbPath
-        ? item.thumbPath.replace(new RegExp(`^thumbs\/${item.machine}\/`), '')
-        : item.path.replace(new RegExp(`^uploads\/${item.machine}\/`), '');
-    } else {
-      subPath = item.path.replace(new RegExp(`^uploads\/${item.machine}\/`), '');
-    }
-    const prefix = kind === 'thumb' ? '/thumb' : (kind === 'download' ? '/download' : '/img');
+    const useThumb = kind === 'thumb' && item.thumbPath;
+    const storedPath = useThumb ? item.thumbPath : item.path;
+    const subPath = storedPath.replace(new RegExp(`^${useThumb ? 'thumbs' : 'uploads'}/${item.machine}/`), '');
+    const prefix = useThumb ? '/thumb' : (kind === 'download' ? '/download' : '/img');
     const encoded = subPath.split('/').map(encodeURIComponent).join('/');
-    return `${prefix}/${item.machine}/${encoded}?key=${encodeURIComponent(state.apiKey)}`;
+    return `${prefix}/${item.machine}/${encoded}`;
+  }
+
+  async function fetchMedia(item, kind, signal) {
+    const res = await fetchWithKey(mediaUrl(item, kind), { signal, cache: 'no-store', redirect: 'error' });
+    if (!res.ok) {
+      const error = new Error(`读取截图失败 HTTP ${res.status}`);
+      error.status = res.status;
+      error.code = res.headers.get('X-SnapVault-Error');
+      throw error;
+    }
+    return res.blob();
+  }
+
+  function createPreviewLoader() {
+    const pending = new Map();
+    const urls = new Set();
+    let controller = new AbortController();
+    const observer = new IntersectionObserver(entries => {
+      for (const { target, isIntersecting } of entries) {
+        const load = pending.get(target);
+        if (!isIntersecting || !load) continue;
+        pending.delete(target);
+        observer.unobserve(target);
+        load();
+      }
+    }, { rootMargin: '160px' });
+
+    return {
+      show(image, item, kind) {
+        const { signal } = controller;
+        const load = async () => {
+          try {
+            const blob = await fetchMedia(item, kind, signal);
+            if (signal.aborted) return;
+            const url = URL.createObjectURL(blob);
+            urls.add(url);
+            image.src = url;
+          } catch (_) {
+            if (!signal.aborted) image.dispatchEvent(new Event('error'));
+          }
+        };
+        if (kind === 'thumb') {
+          pending.set(image, load);
+          observer.observe(image);
+        } else {
+          load();
+        }
+      },
+      clear() {
+        observer.disconnect();
+        pending.clear();
+        controller.abort();
+        controller = new AbortController();
+        for (const url of urls) URL.revokeObjectURL(url);
+        urls.clear();
+      },
+    };
   }
 
   // ===== Toast 与自定义确认框 =====
@@ -175,7 +226,6 @@
 
   function askConfirm(options) {
     return new Promise((resolve) => {
-      el.cfEyebrow.textContent = options.eyebrow || '危险操作';
       el.cfTitle.textContent = options.title || '确认执行？';
       el.cfDesc.textContent = options.desc || '';
       el.cfOkBtn.textContent = options.okText || '确认';
@@ -200,7 +250,6 @@
       const onCancel = () => finish(false);
       const onKey = (e) => {
         if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); }
-        if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); finish(true); }
       };
 
       el.cfOkBtn.addEventListener('click', onOk);
@@ -224,7 +273,7 @@
   }
 
   function updateReadout() {
-    el.roFrames.textContent = pad4(state.total);
+    el.roFrames.textContent = String(state.total);
     el.roMachines.textContent = String(state.machines.length);
     const bytes = state.items.reduce((sum, it) => sum + (it.size || it.origSize || 0), 0);
     el.roVolume.textContent = formatSize(bytes);
@@ -233,25 +282,32 @@
   }
 
   // ===== 网络请求 =====
-  async function apiFetch(endpoint, options = {}) {
-    options.headers = options.headers || {};
-    if (state.apiKey) {
-      options.headers['X-API-Key'] = state.apiKey;
-    }
-    const res = await fetch(endpoint, options);
-    if (res.status === 401) {
-      showKeyModal();
-      throw new Error('鉴权未通过，请填写正确的 API 密钥');
-    }
+  function fetchWithKey(endpoint, options = {}) {
+    const headers = new Headers(options.headers);
+    if (state.apiKey) headers.set('X-API-Key', state.apiKey);
+    return fetch(endpoint, { ...options, headers });
+  }
+
+  async function apiFetch(endpoint, options) {
+    const res = await fetchWithKey(endpoint, options);
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
-      throw new Error(errData.error || `请求失败 HTTP ${res.status}`);
+      if (res.status === 401) showKeyModal();
+      const error = new Error(res.status === 401 ? '鉴权未通过，请填写正确的 API 密钥'
+        : errData.error || `请求失败 HTTP ${res.status}`);
+      error.status = res.status;
+      error.code = errData.code;
+      error.data = errData;
+      throw error;
     }
     return res.json();
   }
 
   // ===== 初始化 =====
   function init() {
+    const compactLayout = window.matchMedia('(max-width: 560px)');
+    setFilterRailExpanded(!compactLayout.matches);
+    compactLayout.addEventListener('change', (event) => setFilterRailExpanded(!event.matches));
     updateKeyIndicator();
 
     if (!state.apiKey) {
@@ -296,21 +352,20 @@
 
     el.startDateFilter.addEventListener('change', () => {
       state.startDate = el.startDateFilter.value;
-      clearActiveChips();
+      setActiveDateRange();
       applyGalleryFilters();
     });
 
     el.endDateFilter.addEventListener('change', () => {
       state.endDate = el.endDateFilter.value;
-      clearActiveChips();
+      setActiveDateRange();
       applyGalleryFilters();
     });
 
     el.emptyResetBtn.addEventListener('click', resetFilters);
 
     el.filterToggleBtn.addEventListener('click', () => {
-      const collapsed = el.filterRail.classList.toggle('hidden');
-      el.filterToggleBtn.setAttribute('aria-expanded', String(!collapsed));
+      setFilterRailExpanded(el.filterRail.classList.contains('hidden'));
     });
 
     el.selectAllBtn.addEventListener('click', toggleSelectAllCurrentPage);
@@ -318,6 +373,11 @@
     el.batchDeleteBtn.addEventListener('click', handleBatchDelete);
     initLightboxEvents();
     initGlobalKeys();
+  }
+
+  function setFilterRailExpanded(expanded) {
+    el.filterRail.classList.toggle('hidden', !expanded);
+    el.filterToggleBtn.setAttribute('aria-expanded', String(expanded));
   }
 
   // 全局快捷键：抽出统一入口，避免多处监听器互相打断
@@ -341,14 +401,14 @@
     });
   }
 
-  function clearActiveChips() {
-    el.quickDates.querySelectorAll('.date-chip').forEach((c) => c.classList.remove('is-active'));
+  function setActiveDateRange(range) {
+    el.quickDates.querySelectorAll('.date-chip').forEach((chip) => {
+      chip.setAttribute('aria-pressed', String(chip.dataset.range === range));
+    });
   }
 
   function applyQuickDateRange(range) {
-    clearActiveChips();
-    const activeChip = el.quickDates.querySelector(`[data-range="${range}"]`);
-    if (activeChip) activeChip.classList.add('is-active');
+    setActiveDateRange(range);
 
     const today = new Date();
     if (range === 'all') {
@@ -386,9 +446,7 @@
     el.pageSizeSelect.value = '48';
     el.startDateFilter.value = '';
     el.endDateFilter.value = '';
-    clearActiveChips();
-    const allChip = el.quickDates.querySelector('[data-range="all"]');
-    if (allChip) allChip.classList.add('is-active');
+    setActiveDateRange('all');
     applyGalleryFilters();
   }
 
@@ -464,7 +522,6 @@
     el.filterRail.inert = true;
     el.galleryGrid.inert = true;
     el.selectAllBtn.disabled = true;
-    el.consoleEl.classList.add('is-busy');
     el.galleryGrid.setAttribute('aria-busy', 'true');
     el.loadingIndicator.classList.remove('hidden');
     updateKeyIndicator();
@@ -478,8 +535,8 @@
       const params = new URLSearchParams();
       if (state.machine) params.append('machine', state.machine);
       if (state.sort) params.append('sort', state.sort);
-      if (state.startDate) params.append('startDate', state.startDate);
-      if (state.endDate) params.append('endDate', state.endDate);
+      if (state.startDate) params.append('startMtime', localMidnightSeconds(state.startDate));
+      if (state.endDate) params.append('endMtime', localMidnightSeconds(state.endDate, true));
       tags.appendFilters(params);
       const filtered = Boolean(state.machine || state.startDate || state.endDate);
       el.filterDot.classList.toggle('is-on', filtered);
@@ -504,7 +561,6 @@
       el.filterRail.inert = false;
       el.galleryGrid.inert = false;
       el.selectAllBtn.disabled = false;
-      el.consoleEl.classList.remove('is-busy');
       el.galleryGrid.setAttribute('aria-busy', 'false');
       el.loadingIndicator.classList.add('hidden');
       updateKeyIndicator();
@@ -514,7 +570,7 @@
   function renderGallery() {
     for (const item of state.items) {
       const id = `${item.machine}:${item.key}`;
-      if (state.selectedKeys.has(id)) state.selectedMap.set(id, item);
+      if (state.selectedMap.has(id)) state.selectedMap.set(id, item);
     }
     renderCards(state.items);
     renderPagination();
@@ -528,31 +584,19 @@
 
   // ===== 渲染卡片 =====
   function renderCards(items) {
+    cardPreviews.clear();
     el.galleryGrid.replaceChildren();
-
-    // 按实际列数错峰：让入场像从左向右扫过一行
-    const cols = (() => {
-      try {
-        const tpl = getComputedStyle(el.galleryGrid).gridTemplateColumns;
-        return Math.max(1, tpl.split(' ').filter(Boolean).length);
-      } catch (_) {
-        return 4;
-      }
-    })();
 
     const frag = document.createDocumentFragment();
 
     items.forEach((item, index) => {
       const itemKeyId = `${item.machine}:${item.key}`;
-      const isSelected = state.selectedKeys.has(itemKeyId);
+      const isSelected = state.selectedMap.has(itemKeyId);
 
       const card = document.createElement('article');
-      card.className = 'card card--enter' + (isSelected ? ' is-selected' : '');
-      card.style.setProperty('--d', `${Math.min(index % cols, 8) * 45 + Math.min(Math.floor(index / cols), 6) * 70}ms`);
-      card.dataset.index = index;
+      card.className = 'card' + (isSelected ? ' is-selected' : '');
       card.dataset.id = itemKeyId;
 
-      const thumbUrl = escapeHtml(mediaUrl(item, 'thumb'));
       const tagLabel = escapeHtml(tags.summary(item));
       const title = escapeHtml(item.origName || item.key);
 
@@ -563,38 +607,35 @@
             <span class="custom-checkbox"></span>
           </label>
           <button type="button" class="card-quick-delete-btn" title="直接删除这张（移入回收站）" aria-label="删除这张">
-            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>
+            <svg class="icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
           </button>
           <span class="card-frame" aria-hidden="true"></span>
-          <span class="card-index">第 ${pad4((state.page - 1) * state.limit + index + 1)} 张</span>
+          <span class="card-index">第 ${(state.page - 1) * state.limit + index + 1} 张</span>
           ${tagLabel ? `<span class="card-tags" title="${tagLabel}">${tagLabel}</span>` : ''}
           <span class="card-broken">预览失败</span>
-          <img class="card-img" src="${thumbUrl}" alt="${title}" loading="lazy" decoding="async">
+          <img class="card-img" alt="${title}" decoding="async">
         </div>
         <div class="card-info">
           <div class="card-title" title="${title}">${title}</div>
           <div class="card-meta">
             <span class="tag-machine">${escapeHtml(item.machine)}</span>
-            <span class="card-meta__time">${formatTimeShort(item.mtime || item.origMtime)}</span>
+            <span class="card-meta__time">${formatTimeShort(item.mtime ?? item.origMtime)}</span>
             <span class="card-meta__size">${formatSize(item.size || item.origSize)}</span>
           </div>
         </div>
       `;
 
       const img = card.querySelector('.card-img');
-      if (img.complete && img.naturalWidth > 0) card.classList.add('is-loaded');
-      img.addEventListener('load', () => card.classList.add('is-loaded'), { once: true });
       img.addEventListener('error', () => card.classList.add('is-broken'), { once: true });
+      cardPreviews.show(img, item, 'thumb');
 
       const chk = card.querySelector('.card-checkbox');
       chk.addEventListener('change', (e) => {
         e.stopPropagation();
         if (chk.checked) {
-          state.selectedKeys.add(itemKeyId);
           state.selectedMap.set(itemKeyId, item);
           card.classList.add('is-selected');
         } else {
-          state.selectedKeys.delete(itemKeyId);
           state.selectedMap.delete(itemKeyId);
           card.classList.remove('is-selected');
         }
@@ -621,9 +662,9 @@
   // ===== 统计与批量栏 =====
   function updateStatsAndBatchBar() {
     el.itemCount.textContent = `共 ${state.total} 张`;
-    el.pageInfo.textContent = `第 ${pad2(state.page)} / ${pad2(state.totalPages)} 页`;
+    el.pageInfo.textContent = `第 ${state.page} / ${state.totalPages} 页`;
 
-    const selectedCount = state.selectedKeys.size;
+    const selectedCount = state.selectedMap.size;
     el.selectedCount.textContent = String(selectedCount);
     el.batchDeleteCount.textContent = String(selectedCount);
 
@@ -639,7 +680,7 @@
 
     const allCurrentPageSelected =
       state.items.length > 0 &&
-      state.items.every((it) => state.selectedKeys.has(`${it.machine}:${it.key}`));
+      state.items.every((it) => state.selectedMap.has(`${it.machine}:${it.key}`));
 
     el.selectAllBtn.textContent = allCurrentPageSelected ? '取消本页' : '全选本页';
   }
@@ -647,15 +688,13 @@
   function toggleSelectAllCurrentPage() {
     const allCurrentPageSelected =
       state.items.length > 0 &&
-      state.items.every((it) => state.selectedKeys.has(`${it.machine}:${it.key}`));
+      state.items.every((it) => state.selectedMap.has(`${it.machine}:${it.key}`));
 
     state.items.forEach((it) => {
       const id = `${it.machine}:${it.key}`;
       if (allCurrentPageSelected) {
-        state.selectedKeys.delete(id);
         state.selectedMap.delete(id);
       } else {
-        state.selectedKeys.add(id);
         state.selectedMap.set(id, it);
       }
     });
@@ -665,7 +704,6 @@
   }
 
   function clearAllSelections() {
-    state.selectedKeys.clear();
     state.selectedMap.clear();
     el.galleryGrid.querySelectorAll('.card.is-selected').forEach(card => {
       card.classList.remove('is-selected');
@@ -686,25 +724,27 @@
   }
 
   async function deleteMany(list) {
-    await apiFetch('/api/files/batch-delete', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ items: list }),
-    });
-    list.forEach(removeSelection);
+    try {
+      return await apiFetch('/api/files/batch-delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: list }),
+      });
+    } catch (err) {
+      if (Array.isArray(err.data?.failed)) return err.data;
+      throw err;
+    }
   }
 
   function removeSelection(item) {
     const id = `${item.machine}:${item.key}`;
-    state.selectedKeys.delete(id);
     state.selectedMap.delete(id);
   }
 
   async function quickDeleteSingleItem(item) {
     const name = item.origName || item.key;
     const ok = await askConfirm({
-      eyebrow: '移入回收站',
-      title: '把这张送进回收站？',
+      title: '移入回收站？',
       desc: `「${name}」将从服务端清单移除（文件移入回收站，客户端下一次对齐时也会下架）。`,
       okText: '移入回收站',
     });
@@ -721,23 +761,28 @@
   }
 
   async function handleBatchDelete() {
-    const count = state.selectedKeys.size;
+    const count = state.selectedMap.size;
     if (count === 0) return;
 
     const ok = await askConfirm({
-      eyebrow: '批量删除',
-      title: `把 ${count} 张移入回收站？`,
+      title: `将 ${count} 张截图移入回收站？`,
       desc: `已选中的 ${count} 张将被移入服务端回收站，客户端下一次对齐时会同步下架。`,
       okText: `移入回收站`,
     });
     if (!ok) return;
 
     try {
-      await deleteMany(Array.from(state.selectedMap.values(), ({ machine, key }) => ({ machine, key })));
-      toast(`已移入回收站 ${count} 张`, 'ok');
-      clearAllSelections();
-      const nextPage = state.items.length === count && state.page > 1 ? state.page - 1 : state.page;
-      await loadGallery(nextPage);
+      const result = await deleteMany(Array.from(state.selectedMap.values(), ({ machine, key }) => ({ machine, key })));
+      result.deleted.forEach(removeSelection);
+      result.skipped?.forEach(removeSelection);
+      const skipped = result.skipped?.length || 0;
+      const failed = result.failed?.length || 0;
+      let message = `已移入回收站 ${result.count} 张`;
+      if (skipped) message += `，已不存在或已删除 ${skipped} 张`;
+      if (failed) message += `，待重试 ${failed} 张`;
+      toast(message, failed ? 'error' : 'ok');
+      updateStatsAndBatchBar();
+      await loadGallery(state.page);
     } catch (err) {
       toast('批量删除失败：' + err.message, 'error');
     }
@@ -754,10 +799,10 @@
     el.paginationBar.classList.remove('hidden');
     el.paginationBar.innerHTML = '';
 
-    const addBtn = (text, target, disabled, cls) => {
+    const addBtn = (text, target, disabled) => {
       const b = document.createElement('button');
       b.type = 'button';
-      b.className = 'page-btn' + (cls ? ` ${cls}` : '');
+      b.className = 'page-btn';
       b.textContent = text;
       b.disabled = disabled;
       b.addEventListener('click', () => goToPage(target));
@@ -775,7 +820,8 @@
         ellipsis.textContent = '···';
         el.paginationBar.appendChild(ellipsis);
       } else {
-        addBtn(String(p), p, false, p === state.page ? 'is-active' : '');
+        const button = addBtn(String(p), p, false);
+        if (p === state.page) button.setAttribute('aria-current', 'page');
       }
     });
 
@@ -818,7 +864,7 @@
 
   function goToPage(targetPage) {
     if (targetPage < 1 || targetPage > state.totalPages || targetPage === state.page) return;
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0 });
     loadGallery(targetPage);
   }
 
@@ -851,10 +897,24 @@
       });
     };
 
-    el.lbDownloadBtn.addEventListener('click', () => {
+    el.lbDownloadBtn.addEventListener('click', async () => {
       const item = state.items[state.activeLightboxIndex];
       if (!item) return;
-      window.open(mediaUrl(item, 'download'), '_blank', 'noopener');
+      el.lbDownloadBtn.disabled = true;
+      try {
+        const url = URL.createObjectURL(await fetchMedia(item, 'download'));
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = item.path.split('/').pop();
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        el.lbDownloadBtn.disabled = false;
+      }
     });
 
     el.lbDeleteBtn.addEventListener('click', async () => {
@@ -863,8 +923,7 @@
       if (!item) return;
       const name = item.origName || item.key;
       const ok = await askConfirm({
-        eyebrow: '移入回收站',
-        title: '把这张送进回收站？',
+        title: '移入回收站？',
         desc: `「${name}」将从服务端清单移除（文件移入回收站，客户端下一次对齐时也会下架）。`,
         okText: '移入回收站',
       });
@@ -914,6 +973,9 @@
 
   function closeLightbox() {
     el.lightbox.classList.add('hidden');
+    el.lbImage.removeAttribute('src');
+    lightboxPreview.clear();
+    filmPreviews.clear();
     document.body.style.overflow = '';
     if (document.activeElement && el.lightbox.contains(document.activeElement)) {
       document.activeElement.blur();
@@ -943,6 +1005,7 @@
   // 胶片条：本页每一帧一张缩略图，当前帧居中高亮
   function renderFilmstrip() {
     if (!el.filmstrip) return;
+    filmPreviews.clear();
     el.filmstrip.replaceChildren();
     state.items.forEach((item, i) => {
       const frame = document.createElement('button');
@@ -952,9 +1015,8 @@
       frame.title = item.origName || item.key;
 
       const img = document.createElement('img');
-      img.src = mediaUrl(item, 'thumb');
       img.alt = '';
-      img.loading = 'lazy';
+      filmPreviews.show(img, item, 'thumb');
       frame.appendChild(img);
 
       frame.addEventListener('click', () => {
@@ -977,7 +1039,7 @@
       if (current) {
         // 手动计算滚动位置，避免 scrollIntoView 触发整页跳动
         const target = frame.offsetLeft - el.filmstrip.clientWidth / 2 + frame.offsetWidth / 2;
-        el.filmstrip.scrollTo({ left: Math.max(0, target), behavior: 'smooth' });
+        el.filmstrip.scrollTo({ left: Math.max(0, target) });
       }
     });
   }
@@ -987,9 +1049,9 @@
     if (!item) return;
 
     el.lbTitle.textContent = item.origName || item.key;
-    el.lbCounter.textContent = `${pad4(state.activeLightboxIndex + 1)} / ${pad4(state.items.length)}`;
+    el.lbCounter.textContent = `${state.activeLightboxIndex + 1} / ${state.items.length}`;
     el.lbMachine.textContent = item.machine;
-    el.lbTime.textContent = formatTime(item.mtime || item.origMtime);
+    el.lbTime.textContent = formatTime(item.mtime ?? item.origMtime);
     el.lbSize.textContent = formatSize(item.size || item.origSize);
 
     const label = tags.summary(item);
@@ -999,13 +1061,20 @@
     el.lbPrevBtn.style.display = state.activeLightboxIndex > 0 ? 'flex' : 'none';
     el.lbNextBtn.style.display = state.activeLightboxIndex < state.items.length - 1 ? 'flex' : 'none';
 
+    el.lbImage.removeAttribute('src');
+    lightboxPreview.clear();
     el.lbImageSpinner.classList.remove('hidden');
     el.lbImage.style.opacity = '0.25';
     el.lbImage.onload = () => {
       el.lbImageSpinner.classList.add('hidden');
       el.lbImage.style.opacity = '1';
     };
-    el.lbImage.src = mediaUrl(item, 'img');
+    el.lbImage.onerror = () => {
+      el.lbImageSpinner.classList.add('hidden');
+      el.lbImage.style.opacity = '1';
+      toast('截图预览加载失败', 'error');
+    };
+    lightboxPreview.show(el.lbImage, item, 'img');
     updateImageTransform();
     syncFilmstrip();
   }

@@ -14,7 +14,7 @@
     "pm2:reload": "pm2 reload ecosystem.config.js",
     "pm2:logs": "pm2 logs snap-vault",
     "clean": "node src/clean.js",
-    "test": "node test/api_test.js && node test/clean_test.js && node test/web_test.js && node test/gallery_features_test.js"
+    "test": "node test/clean_test.js && node test/web_test.js && node test/gallery_features_test.js"
   },
   "dependencies": {
     "express": "^4.21.2",

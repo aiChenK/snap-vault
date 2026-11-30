@@ -1,9 +1,10 @@
-const { galleryTags } = require('./tags');
+const { createHash } = require('crypto');
 const { ApiError } = require('./errors');
 const fs = require('fs');
 const path = require('path');
 const config = require('./config');
-const { atomicWriteFile, sanitizeMachine, ensureDir } = require('./files');
+const { atomicWriteFile, ensureDir, isUnixSecond } = require('./files');
+const { publishMedia, startTrashRecord, moveToTrash, clearTrash } = require('./media');
 
 // 单机排队锁：防止同一台机器并发写入 manifest 产生竞态条件
 const machineLocks = new Map();
@@ -11,11 +12,7 @@ const machineLocks = new Map();
 function withMachineLock(machine, fn) {
   const currentPromise = machineLocks.get(machine) || Promise.resolve();
   const nextPromise = currentPromise
-    .then(() => fn())
-    .catch((err) => {
-      // 保证后续任务依然能继续排队执行
-      throw err;
-    })
+    .then(fn, fn)
     .finally(() => {
       if (machineLocks.get(machine) === nextPromise) {
         machineLocks.delete(machine);
@@ -26,8 +23,11 @@ function withMachineLock(machine, fn) {
 }
 
 function getManifestPath(machine) {
-  const clean = sanitizeMachine(machine);
-  return path.join(config.manifestsDir, `${clean}.json`);
+  return path.join(config.manifestsDir, `${machine}.json`);
+}
+
+function getCleanupMarkerPath(machine) {
+  return path.join(config.manifestsDir, `${machine}.cleanup`);
 }
 
 /**
@@ -35,27 +35,28 @@ function getManifestPath(machine) {
  */
 function recalculateMeta(manifest) {
   let count = 0;
-  let latestMtime = 0;
-  let oldestMtime = 0;
+  let latestMtime;
+  let oldestMtime;
 
   const items = manifest.items || {};
   for (const key of Object.keys(items)) {
     const item = items[key];
     if (item && !item.deletedAt) {
       count++;
-      const mt = item.mtime || item.origMtime || 0;
-      if (mt > latestMtime) {
+      const mt = item.mtime ?? item.origMtime;
+      if (!isUnixSecond(mt)) continue;
+      if (latestMtime === undefined || mt > latestMtime) {
         latestMtime = mt;
       }
-      if (oldestMtime === 0 || mt < oldestMtime) {
+      if (oldestMtime === undefined || mt < oldestMtime) {
         oldestMtime = mt;
       }
     }
   }
 
   manifest.count = count;
-  manifest.latestMtime = latestMtime;
-  manifest.oldestMtime = oldestMtime;
+  manifest.latestMtime = latestMtime ?? 0;
+  manifest.oldestMtime = oldestMtime ?? 0;
   manifest.updatedAt = Math.floor(Date.now() / 1000);
   return manifest;
 }
@@ -64,6 +65,7 @@ function recalculateMeta(manifest) {
  * 内部读取清单文件（无锁，需配合 withMachineLock 或只读使用）
  */
 async function readManifestRaw(machine) {
+  await assertCleanupFinished(machine);
   const filePath = getManifestPath(machine);
   try {
     const content = await fs.promises.readFile(filePath, 'utf8');
@@ -85,32 +87,56 @@ async function readManifestRaw(machine) {
   }
 }
 
+async function assertCleanupFinished(machine) {
+  try {
+    await fs.promises.lstat(getCleanupMarkerPath(machine));
+  } catch (err) {
+    if (err.code === 'ENOENT') return;
+    throw err;
+  }
+  throw new ApiError(409, 'Machine cleanup incomplete; retry machine cleanup before syncing', 'MACHINE_CLEANUP_PENDING');
+}
+
 /**
  * 获取机器的聚合元数据（轻量探测）
  */
 async function getMeta(machine) {
-  const clean = sanitizeMachine(machine);
-  const manifest = await readManifestRaw(clean);
-
-  // 计算墓碑元数据：软删除条目中的最新 mtime
-  // 客户端据此在 Fast-Path 快速追加前感知"服务端已删除更新的文件"，避免误判重传复活
+  const manifest = await readManifestRaw(machine);
   let deletedLatestMtime = 0;
-  for (const key of Object.keys(manifest.items || {})) {
-    const item = manifest.items[key];
-    if (item && item.deletedAt) {
-      const mt = item.mtime || item.origMtime || 0;
-      if (mt > deletedLatestMtime) {
-        deletedLatestMtime = mt;
-      }
+  let tombstoneCount = 0;
+  let comparable = true;
+  const active = [];
+  for (const [key, item] of Object.entries(manifest.items)) {
+    if (!item) continue;
+    if (item.deletedAt) {
+      tombstoneCount++;
+      comparable = false;
+      const mt = item.mtime ?? item.origMtime;
+      if (isUnixSecond(mt) && mt > deletedLatestMtime) deletedLatestMtime = mt;
+    } else if (comparable) {
+      if (item.deleteStartedAt || !hasOriginalVersion(item)) comparable = false;
+      else active.push({ key, item, bytes: Buffer.from(key) });
     }
   }
 
+  let syncDigest;
+  if (comparable) {
+    const hash = createHash('sha256');
+    active.sort((a, b) => Buffer.compare(a.bytes, b.bytes));
+    for (const { key, item, bytes } of active) {
+      hash.update(`${bytes.length}:${key}:${item.origMtime}:${item.origSize}\n`);
+    }
+    syncDigest = `v1:${hash.digest('hex')}`;
+  }
+
   return {
-    machine: clean,
+    machine,
     remoteCount: manifest.count || 0,
-    remoteLatestMtime: manifest.latestMtime || 0,
-    remoteOldestMtime: manifest.oldestMtime || 0,
+    remoteLatestMtime: isUnixSecond(manifest.latestMtime) ? manifest.latestMtime : 0,
+    remoteOldestMtime: isUnixSecond(manifest.oldestMtime) ? manifest.oldestMtime : 0,
     remoteDeletedLatestMtime: deletedLatestMtime,
+    remoteTombstoneCount: tombstoneCount,
+    syncDigest,
   };
 }
 
@@ -118,33 +144,43 @@ async function getMeta(machine) {
  * 获取完整 Manifest
  */
 async function getManifest(machine) {
-  const clean = sanitizeMachine(machine);
-  return await readManifestRaw(clean);
+  return readManifestRaw(machine);
 }
 
-/**
- * 添加或更新单个 Item
- */
-async function addOrUpdateItem(machine, item) {
-  const clean = sanitizeMachine(machine);
-  return withMachineLock(clean, async () => {
-    const manifest = await readManifestRaw(clean);
+async function addOrUpdateItem(machine, item, file, thumb) {
+  return withMachineLock(machine, async () => {
+    const manifest = await readManifestRaw(machine);
     const prev = manifest.items[item.key];
-    if (prev?.tags && prev.size === item.size && prev.mtime === item.mtime) item.tags = prev.tags;
+    if (prev?.deleteStartedAt || prev?.deletedAt) {
+      throw new ApiError(409, 'Finish the previous deletion before uploading this key');
+    }
+    if (prev?.tags && (hasOriginalVersion(prev) && hasOriginalVersion(item)
+      ? prev.origMtime === item.origMtime && prev.origSize === item.origSize
+      : prev.size === item.size && prev.mtime === item.mtime)) item.tags = prev.tags;
     manifest.items[item.key] = item;
-    recalculateMeta(manifest);
-
-    const filePath = getManifestPath(clean);
-    await atomicWriteFile(filePath, JSON.stringify(manifest, null, 2));
-    return manifest;
+    if (prev || !advanceMeta(manifest, item.mtime)) recalculateMeta(manifest);
+    await publishMedia(machine, item, prev, file, thumb, () => writeManifest(machine, manifest));
   });
+}
+
+function advanceMeta(manifest, timestamp) {
+  const { count, latestMtime, oldestMtime } = manifest;
+  if (!Number.isSafeInteger(count) || count < 0
+    || !isUnixSecond(latestMtime) || !isUnixSecond(oldestMtime) || oldestMtime > latestMtime) return false;
+  // 旧清单用零表示缺失的时间，首次遇到此类汇总时从条目重新派生。
+  if (count ? latestMtime === 0 || oldestMtime === 0 : Object.keys(manifest.items).length !== 1) return false;
+  manifest.count = count + 1;
+  manifest.latestMtime = count ? Math.max(latestMtime, timestamp) : timestamp;
+  manifest.oldestMtime = count ? Math.min(oldestMtime, timestamp) : timestamp;
+  manifest.updatedAt = Math.floor(Date.now() / 1000);
+  return true;
 }
 
 async function updateTag(machine, key, category, change) {
   return withMachineLock(machine, async () => {
     const manifest = await readManifestRaw(machine);
     const item = manifest.items[key];
-    if (!item || item.deletedAt) throw new ApiError(404, '截图已删除或不存在');
+    if (!item || item.deletedAt) throw new ApiError(404, '截图已删除或不存在', 'IMAGE_NOT_FOUND');
     const tags = item.tags || [];
     let tag = tags.find(entry => entry.category === category);
     if (!tag) {
@@ -153,84 +189,101 @@ async function updateTag(machine, key, category, change) {
     }
     change(tag);
     item.tags = tags.filter(entry => entry.auto || Object.hasOwn(entry, 'manual'));
-    await atomicWriteFile(getManifestPath(machine), JSON.stringify(manifest, null, 2));
+    await writeManifest(machine, manifest);
     return item.tags;
   });
 }
 
-/**
- * 标记软删除某个 Item
- */
-async function markDeleted(machine, key) {
-  const clean = sanitizeMachine(machine);
-  return withMachineLock(clean, async () => {
-    const manifest = await readManifestRaw(clean);
-    if (!manifest.items[key]) {
-      return { found: false, manifest };
-    }
-    manifest.items[key].deletedAt = Math.floor(Date.now() / 1000);
-    recalculateMeta(manifest);
-
-    const filePath = getManifestPath(clean);
-    await atomicWriteFile(filePath, JSON.stringify(manifest, null, 2));
-    return { found: true, manifest, item: manifest.items[key] };
-  });
-}
-
-/**
- * 墓碑确认清理：客户端确认本地已同步删除后，永久移除清单中的墓碑条目
- * 返回被清除的条目列表 (供路由层清理回收站文件)
- */
-async function purgeTombstones(machine, keys) {
-  const clean = sanitizeMachine(machine);
-  return withMachineLock(clean, async () => {
-    const manifest = await readManifestRaw(clean);
-    const purged = [];
-
-    for (const key of keys) {
-      const item = manifest.items[key];
-      // 仅清除已软删除的墓碑条目，有效条目与不存在条目一律忽略
-      if (item && item.deletedAt) {
-        purged.push(item);
-        delete manifest.items[key];
-      }
-    }
-
-    if (purged.length > 0) {
-      recalculateMeta(manifest);
-      const filePath = getManifestPath(clean);
-      await atomicWriteFile(filePath, JSON.stringify(manifest, null, 2));
-    }
-    return { purged, manifest };
-  });
-}
-
-/**
- * 批量标记软删除某个机器下的多个 Item
- */
 async function markDeletedBatch(machine, keys) {
-  const clean = sanitizeMachine(machine);
-  return withMachineLock(clean, async () => {
-    const manifest = await readManifestRaw(clean);
-    const deletedItems = [];
-    const now = Math.floor(Date.now() / 1000);
+  return withMachineLock(machine, async () => {
+    const manifest = await readManifestRaw(machine);
+    const deleted = [];
+    const skipped = [];
+    const failed = [];
+    let started = false;
+    for (const key of keys) {
+      const item = manifest.items[key];
+      if (item && !item.deletedAt && !item.deleteStartedAt) {
+        startTrashRecord(machine, item);
+        started = true;
+      }
+    }
+    if (started) await writeManifest(machine, manifest);
 
     for (const key of keys) {
       const item = manifest.items[key];
-      if (item && !item.deletedAt) {
-        item.deletedAt = now;
-        deletedItems.push(item);
+      try {
+        if (item && (!item.deletedAt || !item.deletionId)) await moveToTrash(machine, item, manifest.items);
+        if (!item || item.deletedAt) {
+          skipped.push({ key, reason: item ? 'already_deleted' : 'missing' });
+          continue;
+        }
+        item.deletedAt = item.deleteStartedAt;
+        delete item.deleteStartedAt;
+        deleted.push(key);
+      } catch (err) {
+        failed.push(reportFailure('Delete', machine, key, err));
       }
     }
-
-    if (deletedItems.length > 0) {
+    if (deleted.length) {
       recalculateMeta(manifest);
-      const filePath = getManifestPath(clean);
-      await atomicWriteFile(filePath, JSON.stringify(manifest, null, 2));
+      await writeManifest(machine, manifest);
     }
-
-    return { deletedItems, manifest };
+    return { deleted, skipped, failed };
   });
+}
+
+async function purgeTombstones(machine, requests) {
+  return withMachineLock(machine, async () => {
+    const manifest = await readManifestRaw(machine);
+    const purgedKeys = [];
+    const failed = [];
+    let trashCleaned = 0;
+    for (const request of requests) {
+      const { key } = request;
+      const item = manifest.items[key];
+      try {
+        if (!item) continue;
+        if (request.deletedAt !== undefined && !matchesTombstone(item, request)) {
+          throw new ApiError(409, 'Tombstone changed before confirmation');
+        }
+        if (item.deleteStartedAt) throw new ApiError(409, 'Deletion has not finished');
+        if (!item.deletedAt) continue;
+        trashCleaned += await clearTrash(machine, item, manifest.items);
+        delete manifest.items[key];
+        purgedKeys.push(key);
+      } catch (err) {
+        failed.push(reportFailure('Trash', machine, key, err));
+      }
+    }
+    if (purgedKeys.length) {
+      recalculateMeta(manifest);
+      await writeManifest(machine, manifest);
+    }
+    return { purgedKeys, trashCleaned, failed };
+  });
+}
+
+function hasOriginalVersion(item) {
+  return !item.versionUnknown && isUnixSecond(item.origMtime)
+    && Number.isSafeInteger(item.origSize) && item.origSize > 0;
+}
+
+function matchesTombstone(item, request) {
+  return item.deletedAt === request.deletedAt
+    && (item.deletionId || '') === (request.deletionId || '')
+    && (request.origMtime === undefined || item.origMtime === request.origMtime)
+    && (request.origSize === undefined || item.origSize === request.origSize);
+}
+
+function writeManifest(machine, manifest) {
+  return atomicWriteFile(getManifestPath(machine), JSON.stringify(manifest, null, 2));
+}
+
+function reportFailure(action, machine, key, err) {
+  console.warn(`[${action}] ${machine}/${key}:`, err.message);
+  const status = err.status === 409 ? 409 : 500;
+  return { key, status, error: status === 409 ? 'Deletion requires review or retry' : 'Storage operation failed' };
 }
 
 /**
@@ -239,153 +292,20 @@ async function markDeletedBatch(machine, keys) {
 async function listMachines() {
   await ensureDir(config.manifestsDir);
   const files = await fs.promises.readdir(config.manifestsDir);
-  return files
-    .filter((f) => f.endsWith('.json'))
-    .map((f) => path.basename(f, '.json'));
-}
-
-/**
- * 查询截图列表，支持多机器聚合、日期范围筛选、多维度排序、页码分页与游标分页
- */
-async function queryItems({ machine, date, startDate, endDate, cursor, page, limit = 50, sort = 'mtime_desc', filters = [] }) {
-  const machines = machine ? [sanitizeMachine(machine)] : await listMachines();
-  const allItems = [];
-  const facets = new Map();
-
-  // 格式化日期参数为 YYYYMMDD 数字字符串方便比对
-  const toDigits = (d) => (d ? String(d).replace(/-/g, '') : null);
-  let startDigits = toDigits(startDate);
-  let endDigits = toDigits(endDate);
-  if (date && !startDigits && !endDigits) {
-    startDigits = toDigits(date);
-    endDigits = toDigits(date);
-  }
-
-  for (const m of machines) {
-    try {
-      const manifest = await readManifestRaw(m);
-      for (const key of Object.keys(manifest.items || {})) {
-        const item = manifest.items[key];
-        if (item && !item.deletedAt) {
-          // 日期范围过滤
-          if (startDigits || endDigits) {
-            const itemDateDigits = new Date((item.mtime || item.origMtime) * 1000)
-              .toISOString()
-              .slice(0, 10)
-              .replace(/-/g, '');
-            if (startDigits && itemDateDigits < startDigits) {
-              continue;
-            }
-            if (endDigits && itemDateDigits > endDigits) {
-              continue;
-            }
-          }
-          const values = new Map();
-          const tags = galleryTags(item.tags || []);
-          for (const { category, value } of tags) {
-            if (!value) continue;
-            values.set(category, value);
-            if (!facets.has(category)) facets.set(category, new Set());
-            facets.get(category).add(value);
-          }
-          if (!filters.every(({ category, value, match }) => {
-            const actual = values.get(category);
-            return match === 'contains' ? actual?.toLowerCase().includes(value) : actual === value;
-          })) continue;
-          allItems.push({
-            ...item,
-            tags,
-            machine: m,
-          });
-        }
-      }
-    } catch (_) {
-      // 忽略损坏的清单
-    }
-  }
-
-  const tagFacets = Array.from(facets, ([category, values]) => ({
-    category, values: [...values].sort((a, b) => a.localeCompare(b)),
-  })).sort((a, b) => a.category.localeCompare(b.category));
-
-  // 多维度排序支持
-  switch (sort) {
-    case 'mtime_asc':
-      allItems.sort((a, b) => (a.mtime || a.origMtime || 0) - (b.mtime || b.origMtime || 0));
-      break;
-    case 'size_desc':
-      allItems.sort((a, b) => (b.size || b.origSize || 0) - (a.size || a.origSize || 0));
-      break;
-    case 'size_asc':
-      allItems.sort((a, b) => (a.size || a.origSize || 0) - (b.size || b.origSize || 0));
-      break;
-    case 'name_asc':
-      allItems.sort((a, b) => (a.origName || a.key || '').localeCompare(b.origName || b.key || ''));
-      break;
-    case 'name_desc':
-      allItems.sort((a, b) => (b.origName || b.key || '').localeCompare(a.origName || a.key || ''));
-      break;
-    case 'mtime_desc':
-    default:
-      allItems.sort((a, b) => (b.mtime || b.origMtime || 0) - (a.mtime || a.origMtime || 0));
-      break;
-  }
-
-  // 页码分页模式 (若指定 page 参数)
-  if (page !== undefined && page !== null && page !== '') {
-    const parsedPage = Math.max(1, parseInt(page, 10) || 1);
-    const total = allItems.length;
-    const totalPages = Math.ceil(total / limit) || 1;
-    const currentPage = Math.min(parsedPage, totalPages);
-    const startIndex = (currentPage - 1) * limit;
-    const pageItems = allItems.slice(startIndex, startIndex + limit);
-
-    return {
-      items: pageItems,
-      tagFacets,
-      total,
-      page: currentPage,
-      totalPages,
-      limit,
-      hasMore: currentPage < totalPages,
-    };
-  }
-
-  // 游标分页模式 (兼容旧版及探测)
-  let startIndex = 0;
-  if (cursor) {
-    const cursorMtime = parseInt(cursor, 10);
-    if (!isNaN(cursorMtime)) {
-      startIndex = allItems.findIndex((it) => (it.mtime || it.origMtime || 0) < cursorMtime);
-      if (startIndex === -1) {
-        startIndex = allItems.length;
-      }
-    }
-  }
-
-  const pageItems = allItems.slice(startIndex, startIndex + limit);
-  const nextItem = allItems[startIndex + limit];
-  const nextCursor = nextItem ? String(nextItem.mtime || nextItem.origMtime || '') : null;
-
-  return {
-    items: pageItems,
-    tagFacets,
-    total: allItems.length,
-    nextCursor,
-    hasMore: Boolean(nextCursor),
-  };
+  return [...new Set(files
+    .filter(file => /\.(json|cleanup)$/.test(file))
+    .map(file => path.parse(file).name))];
 }
 
 module.exports = {
   withMachineLock,
+  getCleanupMarkerPath,
   updateTag,
   getMeta,
   getManifest,
   addOrUpdateItem,
-  markDeleted,
   markDeletedBatch,
   purgeTombstones,
   listMachines,
-  queryItems,
 };
 

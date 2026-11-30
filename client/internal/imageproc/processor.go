@@ -147,14 +147,7 @@ func decodeByExt(file *os.File, ext string) (image.Image, error) {
 	case ".png":
 		return png.Decode(file)
 	case ".gif":
-		g, err := gif.DecodeAll(file)
-		if err != nil {
-			return nil, fmt.Errorf("解码 GIF 失败: %w", err)
-		}
-		if len(g.Image) == 0 {
-			return nil, fmt.Errorf("GIF 帧数为空")
-		}
-		return g.Image[0], nil
+		return gif.Decode(file)
 	case ".webp":
 		return webp.Decode(file)
 	default:
@@ -193,8 +186,8 @@ func fallbackDecode(file *os.File) (image.Image, error) {
 	}
 	// 5. 尝试 gif 解码
 	if _, err := file.Seek(0, 0); err == nil {
-		if g, err := gif.DecodeAll(file); err == nil && len(g.Image) > 0 {
-			return g.Image[0], nil
+		if img, err := gif.Decode(file); err == nil {
+			return img, nil
 		}
 	}
 	return nil, fmt.Errorf("无法识别图片真实内容格式")

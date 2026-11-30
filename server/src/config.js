@@ -1,5 +1,6 @@
 const path = require('path');
 const fs = require('fs');
+const { isIP } = require('net');
 
 // 自动加载 .env 环境变量文件
 function loadEnv() {
@@ -48,14 +49,31 @@ if (!apiKey || insecureHint) {
     console.error(`[Config] 拒绝启动: ${reason}。请在 .env 中设置强随机密钥后重试!`);
     process.exit(1);
   }
-  console.warn(`[Config] ⚠️ ${reason}, 开发环境将继续启动且跳过鉴权, 请勿公网暴露!`);
+  const behavior = apiKey ? '开发环境仍使用该值鉴权' : '开发环境将跳过鉴权';
+  console.warn(`[Config] ⚠️ ${reason}，${behavior}，请勿公网暴露!`);
+}
+
+const trustedProxies = (process.env.TRUST_PROXY || '').split(',').map(value => value.trim()).filter(Boolean);
+for (const proxy of trustedProxies) {
+  const [address, prefix, extra] = proxy.split('/');
+  const family = isIP(address);
+  if (!family || extra !== undefined || (prefix !== undefined
+    && (!/^\d{1,3}$/.test(prefix) || Number(prefix) < 1 || Number(prefix) > (family === 4 ? 32 : 128)))) {
+    throw new Error('TRUST_PROXY must contain only known proxy IP addresses or CIDR ranges');
+  }
+}
+
+const maxFileSize = parseInt(process.env.MAX_FILE_SIZE || `${50 * 1024 * 1024}`, 10);
+if (!Number.isSafeInteger(maxFileSize) || maxFileSize <= 0) {
+  throw new Error('MAX_FILE_SIZE must be a positive byte count');
 }
 
 const config = {
   port: parseInt(process.env.PORT || '3000', 10),
   apiKey,
+  trustedProxies,
   dataDir: path.resolve(process.env.DATA_DIR || path.join(__dirname, '..', 'data')),
-  maxFileSize: parseInt(process.env.MAX_FILE_SIZE || `${50 * 1024 * 1024}`, 10), // 50MB
+  maxFileSize,
 };
 
 // 预定义各数据子目录路径

@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const config = require('./config');
-const { sanitizeMachine, safeResolve } = require('./files');
+const { atomicWriteFile, sanitizeMachine, safeResolve } = require('./files');
 const manifestManager = require('./manifest');
 
 /**
@@ -22,7 +22,7 @@ async function getDirStats(dirPath) {
   let count = 0;
   let totalBytes = 0;
 
-  if (!fs.existsSync(dirPath)) {
+  if (!await pathPresent(dirPath)) {
     return { exists: false, count, totalBytes };
   }
 
@@ -56,7 +56,7 @@ async function getDirStats(dirPath) {
  * 统计单个文件（清单文件）状态与包含条目数
  */
 async function getFileStats(filePath) {
-  if (!fs.existsSync(filePath)) {
+  if (!await pathPresent(filePath)) {
     return { exists: false, count: 0, totalBytes: 0, itemsCount: 0 };
   }
   try {
@@ -69,7 +69,17 @@ async function getFileStats(filePath) {
     } catch (_) {}
     return { exists: true, count: 1, totalBytes: stat.size, itemsCount };
   } catch (_) {
-    return { exists: false, count: 0, totalBytes: 0, itemsCount: 0 };
+    return { exists: true, count: 0, totalBytes: 0, itemsCount: 0 };
+  }
+}
+
+async function pathPresent(target) {
+  try {
+    await fs.promises.lstat(target);
+    return true;
+  } catch (err) {
+    // 权限不足时仍让实际清理尝试删除，由该操作报告失败。
+    return err.code !== 'ENOENT';
   }
 }
 
@@ -84,6 +94,7 @@ function getMachinePaths(machine) {
     thumbsDir: safeResolve(config.thumbsDir, clean),
     trashDir: safeResolve(config.trashDir, clean),
     manifestFile: safeResolve(config.manifestsDir, `${clean}.json`),
+    cleanupMarker: manifestManager.getCleanupMarkerPath(clean),
   };
 }
 
@@ -93,16 +104,17 @@ function getMachinePaths(machine) {
 async function inspectMachine(machine) {
   const paths = getMachinePaths(machine);
 
-  const [uploadsStats, thumbsStats, trashStats, manifestStats] = await Promise.all([
+  const [uploadsStats, thumbsStats, trashStats, manifestStats, cleanupPending] = await Promise.all([
     getDirStats(paths.uploadsDir),
     getDirStats(paths.thumbsDir),
     getDirStats(paths.trashDir),
     getFileStats(paths.manifestFile),
+    pathPresent(paths.cleanupMarker),
   ]);
 
   const totalFiles = uploadsStats.count + thumbsStats.count + trashStats.count + (manifestStats.exists ? 1 : 0);
   const totalBytes = uploadsStats.totalBytes + thumbsStats.totalBytes + trashStats.totalBytes + manifestStats.totalBytes;
-  const existsAny = uploadsStats.exists || thumbsStats.exists || trashStats.exists || manifestStats.exists;
+  const existsAny = uploadsStats.exists || thumbsStats.exists || trashStats.exists || manifestStats.exists || cleanupPending;
 
   return {
     machine: paths.machine,
@@ -139,48 +151,38 @@ async function cleanMachineData(machine, options = {}) {
       };
     }
 
-    // 2. 依次永久移除各数据目录与清单文件
-    const deleteOperations = [];
-
-    if (stats.uploads.exists) {
-      deleteOperations.push(
-        fs.promises.rm(paths.uploadsDir, { recursive: true, force: true }).catch((err) => {
-          console.warn(`[Clean] 删除原图目录失败 (${paths.uploadsDir}):`, err.message);
-        })
-      );
+    const removed = [];
+    const failed = [];
+    if (stats.exists) {
+      try {
+        // 部分清理留下的清单仍用于重试，停机重启后也不能用它判定同步完成。
+        await atomicWriteFile(paths.cleanupMarker, '');
+        for (const part of ['uploads', 'thumbs', 'trash']) await remove(part, true);
+        if (!failed.length) await remove('manifest', false);
+        if (!failed.length) await fs.promises.rm(paths.cleanupMarker, { force: true });
+      } catch (err) {
+        console.warn(`[Clean] ${clean}/cleanupMarker:`, err.message);
+        failed.push('cleanupMarker');
+      }
     }
-
-    if (stats.thumbs.exists) {
-      deleteOperations.push(
-        fs.promises.rm(paths.thumbsDir, { recursive: true, force: true }).catch((err) => {
-          console.warn(`[Clean] 删除缩略图目录失败 (${paths.thumbsDir}):`, err.message);
-        })
-      );
-    }
-
-    if (stats.trash.exists) {
-      deleteOperations.push(
-        fs.promises.rm(paths.trashDir, { recursive: true, force: true }).catch((err) => {
-          console.warn(`[Clean] 删除回收站目录失败 (${paths.trashDir}):`, err.message);
-        })
-      );
-    }
-
-    if (stats.manifest.exists) {
-      deleteOperations.push(
-        fs.promises.unlink(paths.manifestFile).catch((err) => {
-          console.warn(`[Clean] 删除清单文件失败 (${paths.manifestFile}):`, err.message);
-        })
-      );
-    }
-
-    await Promise.all(deleteOperations);
 
     return {
       ...stats,
       dryRun: false,
-      cleaned: true,
+      cleaned: failed.length === 0,
+      removed,
+      failed,
     };
+
+    async function remove(part, recursive) {
+      try {
+        await fs.promises.rm(stats[part].path, { recursive, force: true });
+        if (stats[part].exists) removed.push(part);
+      } catch (err) {
+        console.warn(`[Clean] ${clean}/${part}:`, err.message);
+        failed.push(part);
+      }
+    }
   });
 }
 

@@ -19,12 +19,7 @@ function timingSafeEqual(a, b) {
  * API Key 鉴权中间件
  * 支持通过 Header (X-API-Key / Authorization) 或 URL 查询参数 (key / apiKey) 传入
  */
-function authMiddleware(req, res, next) {
-  // 如果配置了空的 apiKey，则跳过鉴权
-  if (!config.apiKey) {
-    return next();
-  }
-
+function clientKeyFrom(req) {
   let clientKey = req.headers['x-api-key'];
 
   if (!clientKey && req.headers['authorization']) {
@@ -40,14 +35,20 @@ function authMiddleware(req, res, next) {
     clientKey = req.query.key || req.query.apiKey;
   }
 
-  if (!clientKey || !timingSafeEqual(clientKey, config.apiKey)) {
-    return res.status(401).json({
-      success: false,
-      error: 'Unauthorized: Invalid or missing API Key',
-    });
-  }
-
-  next();
+  return clientKey;
 }
 
-module.exports = authMiddleware;
+function createAuthMiddleware(limitFailedAttempt) {
+  return (req, res, next) => {
+    if (!config.apiKey) return next();
+    const clientKey = clientKeyFrom(req);
+    if (typeof clientKey === 'string' && timingSafeEqual(clientKey, config.apiKey)) return next();
+
+    return limitFailedAttempt(req, res, () => res.status(401).json({
+      success: false,
+      error: 'Unauthorized: Invalid or missing API Key',
+    }));
+  };
+}
+
+module.exports = createAuthMiddleware;

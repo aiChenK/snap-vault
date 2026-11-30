@@ -114,13 +114,31 @@ func (s *Syncer) executeReconcile(localScan *scan.ScanResult, checkResp *api.Che
 		localMap[f.Key] = f
 	}
 
-	// 计算待上传集合: 本地存在，远端既不在有效集合也不在墓碑集合
-	// (命中墓碑说明该文件已在服务端被删除，严禁重传复活，转而进入本地清理集合)
+	var failures []error
 	var toUpload []scan.LocalFile
+	var toLocalTrash []scan.LocalFile
+	replacements := make(map[string]scan.LocalFile)
+	versionedAck := checkResp.RemoteTombstoneCount != nil
 	for _, f := range localScan.Files {
-		_, validExists := remoteValidMap[f.Key]
-		_, tombstoneExists := tombstoneMap[f.Key]
-		if !validExists && !tombstoneExists {
+		if tombstone, exists := tombstoneMap[f.Key]; exists {
+			switch {
+			case !tombstone.HasOriginalVersion():
+				failures = append(failures, fmt.Errorf("%s 的旧墓碑缺少版本信息，已保留本地文件", f.Key))
+			case sameVersion(f, tombstone):
+				toLocalTrash = append(toLocalTrash, f)
+			case versionedAck:
+				replacements[f.Key] = f
+			default:
+				failures = append(failures, fmt.Errorf("%s 已换成新版本，请先升级服务端以确认旧墓碑", f.Key))
+			}
+			continue
+		}
+		current, exists := remoteValidMap[f.Key]
+		if current.DeleteStartedAt != nil {
+			failures = append(failures, fmt.Errorf("%s 在服务端有待重试的删除", f.Key))
+			continue
+		}
+		if !exists || !sameVersion(f, current) {
 			toUpload = append(toUpload, f)
 		}
 	}
@@ -133,20 +151,12 @@ func (s *Syncer) executeReconcile(localScan *scan.ScanResult, checkResp *api.Che
 		}
 	}
 
-	// 计算服务端已删除、需同步清理本地的集合 (删除双向传播)
-	var toLocalTrash []scan.LocalFile
-	for _, f := range localScan.Files {
-		if _, tombstoneExists := tombstoneMap[f.Key]; tombstoneExists {
-			toLocalTrash = append(toLocalTrash, f)
-		}
-	}
-
 	fmt.Printf("[比对结果] 待上传: %d 张，待从服务端删除: %d 张，服务端已删除待本地清理: %d 张\n",
-		len(toUpload), len(toDelete), len(toLocalTrash))
+		len(toUpload)+len(replacements), len(toDelete), len(toLocalTrash))
 
 	// 安全熔断检查 1 (Deletion Circuit Breaker - 服务端方向)
 	// 当待删除比例超过 20% 且数量大于 30 张时，必须显式携带 -force-delete
-	if len(toDelete) > 30 && float64(len(toDelete))/float64(checkResp.RemoteCount) > 0.20 {
+	if len(toDelete) > 30 && float64(len(toDelete))/float64(len(remoteValidMap)) > 0.20 {
 		if !s.cfg.ForceDelete {
 			fmt.Println("----------------------------------------------------------------------")
 			fmt.Printf("⚠️  [安全熔断警告] 待删除数量 (%d 张) 超过服务端总数的 20%% 且大于 30 张！\n", len(toDelete))
@@ -180,7 +190,7 @@ func (s *Syncer) executeReconcile(localScan *scan.ScanResult, checkResp *api.Che
 
 	if s.cfg.DryRun {
 		fmt.Println("[DryRun] 演练模式：跳过实际删除与上传")
-		return nil
+		return errors.Join(failures...)
 	}
 
 	// 执行服务端删除同步
@@ -188,7 +198,7 @@ func (s *Syncer) executeReconcile(localScan *scan.ScanResult, checkResp *api.Che
 		fmt.Printf("[同步删除] 正在将 %d 个文件从服务端软删除至回收站...\n", len(toDelete))
 		for i, delKey := range toDelete {
 			if err := s.apiClient.Delete(s.cfg.Machine, delKey); err != nil {
-				fmt.Printf("  [%d/%d] 删除失败 %s: %v\n", i+1, len(toDelete), delKey, err)
+				failures = append(failures, fmt.Errorf("远端删除 %s: %w", delKey, err))
 			} else {
 				fmt.Printf("  [%d/%d] 已从远端同步移除: %s\n", i+1, len(toDelete), delKey)
 			}
@@ -197,20 +207,16 @@ func (s *Syncer) executeReconcile(localScan *scan.ScanResult, checkResp *api.Che
 
 	// 执行服务端删除的本地传播: 优先移入系统回收站 (macOS 废纸篓 / Windows 回收站 / gio trash)，
 	// 系统回收站不可用时回退至截图目录下的 .snapvault-trash 文件夹
+	trashed := make(map[string]bool)
 	if len(toLocalTrash) > 0 {
 		fmt.Printf("[本地清理] 正在将 %d 个服务端已删除的文件移入回收站 (优先系统回收站)...\n", len(toLocalTrash))
 		for i, f := range toLocalTrash {
-			sysErr := trashToSystem(f.OrigPath)
-			if sysErr == nil {
-				fmt.Printf("  [%d/%d] 已移入系统回收站: %s\n", i+1, len(toLocalTrash), f.OrigName)
-				continue
-			}
-			dst, ferr := s.moveToLocalTrash(f)
-			if ferr != nil {
-				fmt.Printf("  [%d/%d] 移入回收站失败 %s (系统回收站: %v; 本地回收站: %v)\n",
-					i+1, len(toLocalTrash), f.OrigName, sysErr, ferr)
+			result, err := s.trashLocalVersion(f)
+			if err != nil {
+				failures = append(failures, fmt.Errorf("本地回收 %s: %w", f.OrigName, err))
 			} else {
-				fmt.Printf("  [%d/%d] 已移入本地回收站: %s\n", i+1, len(toLocalTrash), dst)
+				trashed[f.Key] = true
+				fmt.Printf("  [%d/%d] %s\n", i+1, len(toLocalTrash), result)
 			}
 		}
 	}
@@ -219,34 +225,79 @@ func (s *Syncer) executeReconcile(localScan *scan.ScanResult, checkResp *api.Che
 	// 注: 本次同步新建的服务端墓碑 (上方 toDelete 产生) 不在 tombstoneMap 中，
 	//     自然保留一个同步周期的服务端回收站恢复窗口，待下次同步确认
 	var ackKeys []string
-	for key := range tombstoneMap {
-		if f, exists := localMap[key]; exists {
-			// 本地扫描时仍存在该文件: 仅当本次已成功移入回收站 (文件已不存在) 时才确认
-			if _, err := os.Stat(f.OrigPath); err == nil {
-				continue // 移入回收站失败，保留墓碑待下次同步重试
-			}
+	var refs []api.TombstoneRef
+	for key, tombstone := range tombstoneMap {
+		_, replacing := replacements[key]
+		if _, exists := localMap[key]; exists && !trashed[key] && !replacing {
+			continue
 		}
 		ackKeys = append(ackKeys, key)
+		if versionedAck {
+			ref := api.TombstoneRef{Key: key, DeletedAt: *tombstone.DeletedAt, DeletionID: tombstone.DeletionID}
+			if tombstone.HasOriginalVersion() {
+				ref.OrigMtime, ref.OrigSize = tombstone.OrigMtime, tombstone.OrigSize
+			}
+			refs = append(refs, ref)
+		}
 	}
 	if len(ackKeys) > 0 {
-		if ackResp, err := s.apiClient.AckTombstones(s.cfg.Machine, ackKeys); err != nil {
-			fmt.Printf("[墓碑确认] 上报失败 (下次同步将重试): %v\n", err)
-		} else {
-			fmt.Printf("[墓碑确认] 已确认 %d 个墓碑同步完成，服务端永久清除条目并清理回收站文件 %d 个\n",
-				len(ackKeys), ackResp.TrashCleaned)
+		ackResp, err := s.apiClient.AckTombstones(s.cfg.Machine, ackKeys, refs)
+		if err != nil {
+			failures = append(failures, err)
 		}
+		if ackResp != nil {
+			fmt.Printf("[墓碑确认] 已确认 %d 个墓碑同步完成，服务端永久清除条目并清理回收站文件 %d 个\n",
+				ackResp.Purged, ackResp.TrashCleaned)
+			for _, key := range ackResp.PurgedKeys {
+				if f, exists := replacements[key]; exists {
+					toUpload = append(toUpload, f)
+					delete(replacements, key)
+				}
+			}
+		}
+	}
+	for key := range replacements {
+		failures = append(failures, fmt.Errorf("%s 的旧墓碑尚未确认，新版本待上传", key))
 	}
 
 	// 执行增量上传
 	if len(toUpload) > 0 {
 		fmt.Printf("[增量上传] 正在上传 %d 张新增截图...\n", len(toUpload))
 		if err := s.uploadFilesConcurrently(toUpload); err != nil {
-			return err
+			failures = append(failures, err)
 		}
 	}
 
+	if len(failures) > 0 {
+		return errors.Join(failures...)
+	}
 	fmt.Printf("🎉 全量对齐完成！耗时: %v\n", time.Since(startTime))
 	return nil
+}
+
+func sameVersion(file scan.LocalFile, item api.ManifestItem) bool {
+	return item.HasOriginalVersion() && file.OrigMtime == *item.OrigMtime && file.OrigSize == item.OrigSize
+}
+
+func (s *Syncer) trashLocalVersion(file scan.LocalFile) (string, error) {
+	info, err := os.Stat(file.OrigPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return "文件已不存在: " + file.OrigName, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || info.ModTime().Unix() != file.OrigMtime || info.Size() != file.OrigSize {
+		return "", errors.New("扫描后文件版本已变化")
+	}
+	if err := trashToSystem(file.OrigPath); err != nil {
+		dst, fallbackErr := s.moveToLocalTrash(file)
+		if fallbackErr != nil {
+			return "", fmt.Errorf("系统回收站: %v，本地回收站: %w", err, fallbackErr)
+		}
+		return "已移入本地回收站: " + dst, nil
+	}
+	return "已移入系统回收站: " + file.OrigName, nil
 }
 
 // moveToLocalTrash 将服务端已删除的本地文件移入截图目录下的回收站 (按日期分组，重名自动追加序号)
@@ -303,18 +354,23 @@ func (s *Syncer) uploadFilesConcurrently(files []scan.LocalFile) error {
 	var completedCount int64
 	var totalSavedBytes int64
 	var wg sync.WaitGroup
-	var uploadErr error
-	var errOnce sync.Once
+	var failures []error
+	var failuresMu sync.Mutex
+	recordFailure := func(err error) {
+		failuresMu.Lock()
+		failures = append(failures, err)
+		failuresMu.Unlock()
+	}
 
-	for w := 1; w <= workerCount; w++ {
+	for range workerCount {
 		wg.Add(1)
-		go func(workerID int) {
+		go func() {
 			defer wg.Done()
 			for file := range taskCh {
 				// 客户端转码与生成缩略图 (去 EXIF)
 				processed, err := imageproc.ProcessImage(file.OrigPath, thumbCfg)
 				if err != nil {
-					fmt.Printf("[Worker %d] 处理图片失败 %s: %v\n", workerID, file.OrigName, err)
+					recordFailure(fmt.Errorf("处理图片 %s: %w", file.OrigName, err))
 					continue
 				}
 
@@ -330,10 +386,7 @@ func (s *Syncer) uploadFilesConcurrently(files []scan.LocalFile) error {
 				}
 
 				if err := s.apiClient.Upload(params); err != nil {
-					fmt.Printf("[Worker %d] 上传失败 %s: %v\n", workerID, file.Key, err)
-					errOnce.Do(func() {
-						uploadErr = err
-					})
+					recordFailure(fmt.Errorf("上传 %s: %w", file.Key, err))
 					continue
 				}
 
@@ -350,15 +403,15 @@ func (s *Syncer) uploadFilesConcurrently(files []scan.LocalFile) error {
 					formatBytes(int64(len(processed.ThumbData))),
 				)
 			}
-		}(w)
+		}()
 	}
 
 	wg.Wait()
 
-	if uploadErr != nil {
-		return fmt.Errorf("部分文件上传时出现异常: %w", uploadErr)
+	if len(failures) > 0 {
+		fmt.Printf("已上传 %d/%d 张，%d 张待重试。\n", completedCount, total, len(failures))
+		return errors.Join(failures...)
 	}
-
 	fmt.Printf("✓ 共完成 %d 张截图上传，客户端压缩节省带宽: %s\n", completedCount, formatBytes(totalSavedBytes))
 	return nil
 }

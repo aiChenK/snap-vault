@@ -73,6 +73,8 @@ function printHelp() {
   -l, --list             列出服务端当前存储的所有计算机及其占用统计
   -h, --help             显示此帮助信息并退出
 
+实际删除前请停止对相同 DATA_DIR 的写入。
+
 示例:
   # 查看服务端已有计算机列表
   node src/clean.js --list
@@ -219,12 +221,15 @@ async function main() {
   console.log('\n==================================================================');
   console.log('                       清理完成报告                               ');
   console.log('==================================================================');
-  if (result.uploads.exists) console.log(`  ✓ 已删除原图目录   : uploads/${cleanMachine}/ (${result.uploads.count} 个文件)`);
-  if (result.thumbs.exists)  console.log(`  ✓ 已删除缩略图目录 : thumbs/${cleanMachine}/ (${result.thumbs.count} 个文件)`);
-  if (result.trash.exists)   console.log(`  ✓ 已删除回收站目录 : trash/${cleanMachine}/ (${result.trash.count} 个文件)`);
-  if (result.manifest.exists)console.log(`  ✓ 已删除清单文件   : manifests/${cleanMachine}.json`);
+  for (const part of result.removed) console.log(`  ✓ 已清理 ${result[part].path}`);
+  if (!result.cleaned) {
+    for (const part of result.failed) console.error(`  ✗ 清理失败 ${result[part]?.path || part}`);
+    console.error(`计算机 "${cleanMachine}" 清理未完成，可重试。`);
+    process.exitCode = 1;
+    return;
+  }
   console.log('------------------------------------------------------------------');
-  console.log(`🎉 计算机 "${cleanMachine}" 已彻底清理完毕！共释放磁盘空间 ${formatBytes(result.totalBytes)}。`);
+  console.log(`🎉 计算机 "${cleanMachine}" 已彻底清理完毕！`);
   console.log('==================================================================\n');
 }
 

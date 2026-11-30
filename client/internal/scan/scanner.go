@@ -1,11 +1,13 @@
 package scan
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 // LocalFile 本地扫描出的截图文件元数据
@@ -37,7 +39,10 @@ var supportedExtensions = map[string]bool{
 func ToVirtualKey(fileName string) string {
 	ext := filepath.Ext(fileName)
 	base := strings.TrimSuffix(fileName, ext)
-	return base + ".jpg"
+	// 与服务端对 Key 的 JavaScript trim() 一致。
+	return strings.TrimLeftFunc(base+".jpg", func(r rune) bool {
+		return r == '\ufeff' || (r != '\u0085' && unicode.IsSpace(r))
+	})
 }
 
 // ScanDirectory 扫描指定目录，筛选截图并按 mtime 从小到大升序排序
@@ -66,8 +71,11 @@ func ScanDirectory(dirPath string) (*ScanResult, error) {
 		}
 
 		info, err := entry.Info()
-		if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("读取截图状态失败 %s: %w", name, err)
 		}
 
 		vKey := ToVirtualKey(name)

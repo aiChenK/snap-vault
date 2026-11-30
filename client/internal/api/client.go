@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -28,22 +29,41 @@ type CheckResponse struct {
 	RemoteLatestMtime        int64  `json:"remoteLatestMtime"`
 	RemoteOldestMtime        int64  `json:"remoteOldestMtime"`
 	RemoteDeletedLatestMtime int64  `json:"remoteDeletedLatestMtime"`
+	RemoteTombstoneCount     *int   `json:"remoteTombstoneCount"`
+	SyncDigest               string `json:"syncDigest"`
 	Error                    string `json:"error,omitempty"`
 }
 
 // ManifestItem 清单条目
 type ManifestItem struct {
+	Key             string `json:"key"`
+	OrigName        string `json:"origName"`
+	OrigSize        int64  `json:"origSize"`
+	OrigMtime       *int64 `json:"origMtime"`
+	Mtime           int64  `json:"mtime"`
+	Size            int64  `json:"size"`
+	ThumbSize       int64  `json:"thumbSize"`
+	Path            string `json:"path"`
+	ThumbPath       string `json:"thumbPath"`
+	UploadedAt      int64  `json:"uploadedAt"`
+	DeletedAt       *int64 `json:"deletedAt"`
+	DeleteStartedAt *int64 `json:"deleteStartedAt"`
+	DeletionID      string `json:"deletionId"`
+	VersionUnknown  bool   `json:"versionUnknown"`
+}
+
+func (item ManifestItem) HasOriginalVersion() bool {
+	return !item.VersionUnknown && item.OrigMtime != nil &&
+		*item.OrigMtime >= -8640000000000 && *item.OrigMtime <= 8640000000000 &&
+		item.OrigSize > 0 && item.OrigSize <= 9007199254740991
+}
+
+type TombstoneRef struct {
 	Key        string `json:"key"`
-	OrigName   string `json:"origName"`
-	OrigSize   int64  `json:"origSize"`
-	OrigMtime  int64  `json:"origMtime"`
-	Mtime      int64  `json:"mtime"`
-	Size       int64  `json:"size"`
-	ThumbSize  int64  `json:"thumbSize"`
-	Path       string `json:"path"`
-	ThumbPath  string `json:"thumbPath"`
-	UploadedAt int64  `json:"uploadedAt"`
-	DeletedAt  *int64 `json:"deletedAt"`
+	DeletedAt  int64  `json:"deletedAt"`
+	DeletionID string `json:"deletionId,omitempty"`
+	OrigSize   int64  `json:"origSize,omitempty"`
+	OrigMtime  *int64 `json:"origMtime,omitempty"`
 }
 
 // ManifestResponse GET /api/manifest 的响应结构体
@@ -59,10 +79,11 @@ type ManifestResponse struct {
 
 // AckResponse POST /api/tombstones/ack 的响应结构体
 type AckResponse struct {
-	Success      bool   `json:"success"`
-	Purged       int    `json:"purged"`
-	TrashCleaned int    `json:"trashCleaned"`
-	Error        string `json:"error,omitempty"`
+	Success      bool     `json:"success"`
+	Purged       int      `json:"purged"`
+	TrashCleaned int      `json:"trashCleaned"`
+	PurgedKeys   []string `json:"purgedKeys"`
+	Error        string   `json:"error,omitempty"`
 }
 
 // UploadParams 上传请求参数
@@ -99,6 +120,60 @@ func (c *Client) newRequest(method, endpoint string, body io.Reader) (*http.Requ
 	return req, nil
 }
 
+const maxRetryAfter = 15 * time.Minute
+
+func (c *Client) do(req *http.Request, retryUpload bool) (*http.Response, error) {
+	resp, err := c.HTTPClient.Do(req)
+	if err == nil && resp.StatusCode != http.StatusTooManyRequests &&
+		(!retryUpload || resp.StatusCode < 500) {
+		return resp, nil
+	}
+	if err != nil && !retryUpload {
+		return nil, err
+	}
+
+	delay := 500 * time.Millisecond
+	if err == nil && resp.StatusCode == http.StatusTooManyRequests {
+		delay = retryDelay(resp.Header.Get("Retry-After"))
+		if delay > maxRetryAfter {
+			return resp, nil
+		}
+		fmt.Printf("[限流] 服务端返回 429，等待 %v 后重试。\n", delay.Round(time.Second))
+	}
+	if resp != nil {
+		resp.Body.Close()
+	}
+	retry := req.Clone(req.Context())
+	if req.GetBody != nil {
+		retry.Body, err = req.GetBody()
+		if err != nil {
+			return nil, err
+		}
+	}
+	select {
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	case <-time.After(delay):
+		return c.HTTPClient.Do(retry)
+	}
+}
+
+func retryDelay(value string) time.Duration {
+	value = strings.TrimSpace(value)
+	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil {
+		if seconds > uint64(maxRetryAfter/time.Second) {
+			return maxRetryAfter + time.Second
+		}
+		return time.Duration(seconds) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) {
+		return maxRetryAfter + time.Second
+	}
+	if deadline, err := http.ParseTime(value); err == nil {
+		return max(time.Until(deadline), 0)
+	}
+	return time.Second
+}
+
 // Check 轻量探测远程聚合状态
 func (c *Client) Check(machine string) (*CheckResponse, error) {
 	payload := map[string]string{"machine": machine}
@@ -110,7 +185,7 @@ func (c *Client) Check(machine string) (*CheckResponse, error) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.HTTPClient.Do(req)
+	resp, err := c.do(req, false)
 	if err != nil {
 		return nil, fmt.Errorf("请求 /api/check 失败: %w", err)
 	}
@@ -137,7 +212,7 @@ func (c *Client) GetManifest(machine string) (*ManifestResponse, error) {
 		return nil, err
 	}
 
-	resp, err := c.HTTPClient.Do(req)
+	resp, err := c.do(req, false)
 	if err != nil {
 		return nil, fmt.Errorf("请求 /api/manifest 失败: %w", err)
 	}
@@ -191,30 +266,22 @@ func (c *Client) Upload(params UploadParams) error {
 		return fmt.Errorf("关闭 multipart 写入流失败: %w", err)
 	}
 
-	// 支持 1 次重试
-	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
-		req, err := c.newRequest("POST", "/api/upload", bytes.NewReader(body.Bytes()))
-		if err != nil {
-			return err
-		}
-		req.Header.Set("Content-Type", writer.FormDataContentType())
-
-		resp, err := c.HTTPClient.Do(req)
-		if err == nil {
-			defer resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				return nil
-			}
-			respBody, _ := io.ReadAll(resp.Body)
-			lastErr = fmt.Errorf("上传失败 HTTP %d: %s", resp.StatusCode, string(respBody))
-		} else {
-			lastErr = err
-		}
-		time.Sleep(500 * time.Millisecond)
+	req, err := c.newRequest("POST", "/api/upload", bytes.NewReader(body.Bytes()))
+	if err != nil {
+		return err
 	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
 
-	return lastErr
+	resp, err := c.do(req, true)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("上传失败 HTTP %d: %s", resp.StatusCode, string(respBody))
+	}
+	return nil
 }
 
 // Delete 删除远程截图
@@ -231,7 +298,7 @@ func (c *Client) Delete(machine, key string) error {
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.HTTPClient.Do(req)
+	resp, err := c.do(req, false)
 	if err != nil {
 		return fmt.Errorf("请求 /api/file 失败: %w", err)
 	}
@@ -246,10 +313,12 @@ func (c *Client) Delete(machine, key string) error {
 }
 
 // AckTombstones 确认服务端墓碑已在本地同步删除，服务端将永久清除对应清单条目与回收站文件
-func (c *Client) AckTombstones(machine string, keys []string) (*AckResponse, error) {
-	payload := map[string]interface{}{
-		"machine": machine,
-		"keys":    keys,
+func (c *Client) AckTombstones(machine string, keys []string, refs []TombstoneRef) (*AckResponse, error) {
+	payload := map[string]interface{}{"machine": machine}
+	if refs != nil {
+		payload["tombstones"] = refs
+	} else {
+		payload["keys"] = keys
 	}
 	data, _ := json.Marshal(payload)
 
@@ -259,20 +328,18 @@ func (c *Client) AckTombstones(machine string, keys []string) (*AckResponse, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.HTTPClient.Do(req)
+	resp, err := c.do(req, false)
 	if err != nil {
 		return nil, fmt.Errorf("请求 /api/tombstones/ack 失败: %w", err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("墓碑确认失败 HTTP %d: %s", resp.StatusCode, string(body))
-	}
-
 	var res AckResponse
 	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
-		return nil, fmt.Errorf("解析墓碑确认响应失败: %w", err)
+		return nil, fmt.Errorf("解析墓碑确认响应失败 (HTTP %d): %w", resp.StatusCode, err)
+	}
+	if resp.StatusCode != http.StatusOK || !res.Success {
+		return &res, fmt.Errorf("墓碑确认失败 HTTP %d: %s", resp.StatusCode, res.Error)
 	}
 	return &res, nil
 }
