@@ -168,8 +168,8 @@
 
   function createPreviewLoader() {
     const pending = new Map();
-    const urls = new Set();
-    let controller = new AbortController();
+    const urls = new Map();
+    const active = new Map();
     const observer = new IntersectionObserver(entries => {
       for (const { target, isIntersecting } of entries) {
         const load = pending.get(target);
@@ -180,18 +180,38 @@
       }
     }, { rootMargin: '160px' });
 
+    function drop(image) {
+      pending.delete(image);
+      observer.unobserve(image);
+      const req = active.get(image);
+      if (req) {
+        req.abort();
+        active.delete(image);
+      }
+      const url = urls.get(image);
+      if (url) {
+        URL.revokeObjectURL(url);
+        urls.delete(image);
+      }
+    }
+
     return {
       show(image, item, kind) {
-        const { signal } = controller;
+        drop(image);
+        const itemController = new AbortController();
+        active.set(image, itemController);
+        const { signal } = itemController;
         const load = async () => {
           try {
             const blob = await fetchMedia(item, kind, signal);
             if (signal.aborted) return;
             const url = URL.createObjectURL(blob);
-            urls.add(url);
+            urls.set(image, url);
             image.src = url;
           } catch (_) {
             if (!signal.aborted) image.dispatchEvent(new Event('error'));
+          } finally {
+            if (active.get(image) === itemController) active.delete(image);
           }
         };
         if (kind === 'thumb') {
@@ -201,12 +221,13 @@
           load();
         }
       },
+      drop,
       clear() {
         observer.disconnect();
         pending.clear();
-        controller.abort();
-        controller = new AbortController();
-        for (const url of urls) URL.revokeObjectURL(url);
+        for (const req of active.values()) req.abort();
+        active.clear();
+        for (const url of urls.values()) URL.revokeObjectURL(url);
         urls.clear();
       },
     };
@@ -976,6 +997,7 @@
     el.lbImage.removeAttribute('src');
     lightboxPreview.clear();
     filmPreviews.clear();
+    if (el.filmstrip) el.filmstrip.replaceChildren();
     document.body.style.overflow = '';
     if (document.activeElement && el.lightbox.contains(document.activeElement)) {
       document.activeElement.blur();
@@ -1002,31 +1024,70 @@
     el.lbImage.style.transform = `scale(${state.zoomLevel})`;
   }
 
-  // 胶片条：本页每一帧一张缩略图，当前帧居中高亮
+  function createFilmFrame(item, id) {
+    const frame = document.createElement('button');
+    frame.type = 'button';
+    frame.className = 'film-frame';
+    frame.dataset.id = id;
+    frame.setAttribute('role', 'tab');
+    frame.title = item.origName || item.key;
+
+    const img = document.createElement('img');
+    img.alt = '';
+    filmPreviews.show(img, item, 'thumb');
+    frame.appendChild(img);
+
+    frame.addEventListener('click', () => {
+      const currentIndex = state.items.findIndex(entry => `${entry.machine}:${entry.key}` === id);
+      if (currentIndex === -1) return;
+      state.activeLightboxIndex = currentIndex;
+      state.zoomLevel = 1;
+      renderLightboxContent();
+    });
+
+    return frame;
+  }
+
+  // 胶片条：按条目标识复用已有缩略图，仅增删变更帧，避免删图等局部更新时整条重刷
   function renderFilmstrip() {
     if (!el.filmstrip) return;
-    filmPreviews.clear();
-    el.filmstrip.replaceChildren();
-    state.items.forEach((item, i) => {
-      const frame = document.createElement('button');
-      frame.type = 'button';
-      frame.className = 'film-frame';
-      frame.setAttribute('role', 'tab');
-      frame.title = item.origName || item.key;
 
-      const img = document.createElement('img');
-      img.alt = '';
-      filmPreviews.show(img, item, 'thumb');
-      frame.appendChild(img);
+    const existing = new Map();
+    for (const frame of el.filmstrip.querySelectorAll('.film-frame')) {
+      const id = frame.dataset.id;
+      if (id && !existing.has(id)) {
+        existing.set(id, frame);
+      } else {
+        const img = frame.querySelector('img');
+        if (img) filmPreviews.drop(img);
+        frame.remove();
+      }
+    }
 
-      frame.addEventListener('click', () => {
-        state.activeLightboxIndex = i;
-        state.zoomLevel = 1;
-        renderLightboxContent();
-      });
-
-      el.filmstrip.appendChild(frame);
+    const nextFrames = state.items.map((item) => {
+      const id = `${item.machine}:${item.key}`;
+      const reused = existing.get(id);
+      if (reused) {
+        existing.delete(id);
+        reused.title = item.origName || item.key;
+        return reused;
+      }
+      return createFilmFrame(item, id);
     });
+
+    for (const unused of existing.values()) {
+      const img = unused.querySelector('img');
+      if (img) filmPreviews.drop(img);
+      unused.remove();
+    }
+
+    nextFrames.forEach((frame, i) => {
+      const cursor = el.filmstrip.children[i];
+      if (cursor !== frame) {
+        el.filmstrip.insertBefore(frame, cursor || null);
+      }
+    });
+
     syncFilmstrip();
   }
 
