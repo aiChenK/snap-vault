@@ -5,8 +5,11 @@ const config = require('../config');
 const { sanitizeMachine, safeResolve } = require('../files');
 
 const router = express.Router();
+const thumbnailMaxAge = 7 * 24 * 60 * 60;
+const originalMaxAge = 3 * 24 * 60 * 60;
 
 function imageNotFound(res) {
+  res.set('Cache-Control', 'private, no-store');
   return res.set('X-SnapVault-Error', 'IMAGE_NOT_FOUND').status(404).send('Image Not Found');
 }
 
@@ -24,8 +27,7 @@ router.get('/img/:machine/*', (req, res, next) => {
       return imageNotFound(res);
     }
 
-    res.setHeader('Content-Type', 'image/jpeg');
-    res.sendFile(filePath, { cacheControl: false }, err => {
+    sendPreview(req, res, filePath, originalMaxAge, err => {
       if (!err || err.code === 'ECONNABORTED') return;
       if (err.status === 404 && !res.headersSent) return imageNotFound(res);
       next(err);
@@ -46,23 +48,28 @@ router.get('/thumb/:machine/*', (req, res, next) => {
     if (!subPath) return res.status(404).send('Not Found');
 
     const thumbPath = safeResolve(config.thumbsDir, path.join(machine, subPath));
-    if (fs.existsSync(thumbPath)) {
-      res.setHeader('Content-Type', 'image/jpeg');
-      return res.sendFile(thumbPath, { cacheControl: false });
-    }
+    if (fs.existsSync(thumbPath)) return sendPreview(req, res, thumbPath, thumbnailMaxAge);
 
     // 回退到原图
     const origPath = safeResolve(config.uploadsDir, path.join(machine, subPath));
-    if (fs.existsSync(origPath)) {
-      res.setHeader('Content-Type', 'image/jpeg');
-      return res.sendFile(origPath, { cacheControl: false });
-    }
+    if (fs.existsSync(origPath)) return sendPreview(req, res, origPath, originalMaxAge);
 
     res.status(404).send('Thumbnail Not Found');
   } catch (err) {
     next(err);
   }
 });
+
+function sendPreview(req, res, filePath, maxAge, callback) {
+  const headers = { 'Content-Type': 'image/jpeg' };
+  const { v, key, apiKey } = req.query;
+  // 无版本的直链和含密钥的 URL 沿用默认的 no-store。
+  if (typeof v === 'string' && v && key === undefined && apiKey === undefined) {
+    headers['Cache-Control'] = `private, max-age=${maxAge}`;
+    res.vary(['X-API-Key', 'Authorization']);
+  }
+  return res.sendFile(filePath, { cacheControl: false, headers }, callback);
+}
 
 /**
  * 下载原图 /download/:machine/*

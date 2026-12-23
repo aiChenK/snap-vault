@@ -34,13 +34,14 @@ router.get('/manifest', async (req, res, next) => {
     const data = await manifestManager.getManifest(machine);
     if (!isUnixSecond(data.latestMtime)) data.latestMtime = 0;
     if (!isUnixSecond(data.oldestMtime)) data.oldestMtime = 0;
-    // 标签只用于画廊，桌面端对齐文件时无需传输。
+    // 画廊标签和预览缓存版本不参与桌面端同步。
     for (const [key, item] of Object.entries(data.items)) {
       if (!item) {
         delete data.items[key];
         continue;
       }
       delete item.tags;
+      delete item.mediaVersion;
       delete item.trashPath;
       delete item.trashThumbPath;
       if (item.origName != null && typeof item.origName !== 'string') item.origName = item.key;

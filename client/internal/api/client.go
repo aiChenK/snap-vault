@@ -122,40 +122,63 @@ func (c *Client) newRequest(method, endpoint string, body io.Reader) (*http.Requ
 
 const maxRetryAfter = 15 * time.Minute
 
-func (c *Client) do(req *http.Request, retryUpload bool) (*http.Response, error) {
+// do 返回响应和实际发起的重试次数。非上传请求仅在限流时重试。
+func (c *Client) do(req *http.Request, upload *UploadParams) (*http.Response, int, error) {
+	started := time.Now()
 	resp, err := c.HTTPClient.Do(req)
 	if err == nil && resp.StatusCode != http.StatusTooManyRequests &&
-		(!retryUpload || resp.StatusCode < 500) {
-		return resp, nil
+		(upload == nil || resp.StatusCode < 500) {
+		return resp, 0, nil
 	}
-	if err != nil && !retryUpload {
-		return nil, err
+	if err != nil && upload == nil {
+		return nil, 0, err
 	}
 
+	elapsed := time.Since(started).Round(time.Millisecond)
 	delay := 500 * time.Millisecond
 	if err == nil && resp.StatusCode == http.StatusTooManyRequests {
 		delay = retryDelay(resp.Header.Get("Retry-After"))
 		if delay > maxRetryAfter {
-			return resp, nil
+			return resp, 0, nil
 		}
-		fmt.Printf("[限流] 服务端返回 429，等待 %v 后重试。\n", delay.Round(time.Second))
 	}
 	if resp != nil {
 		resp.Body.Close()
 	}
 	retry := req.Clone(req.Context())
 	if req.GetBody != nil {
-		retry.Body, err = req.GetBody()
-		if err != nil {
-			return nil, err
+		body, bodyErr := req.GetBody()
+		if bodyErr != nil {
+			return nil, 0, bodyErr
 		}
+		retry.Body = body
+	}
+	if upload != nil {
+		fmt.Printf("[重试] %s 首次上传失败 (%s, 耗时: %v)，等待 %v 后重试。\n",
+			upload.OrigName, retryReason(resp, err), elapsed, delay.Round(time.Millisecond))
+	} else {
+		fmt.Printf("[限流] 服务端返回 429，等待 %v 后重试。\n", delay.Round(time.Second))
 	}
 	select {
 	case <-req.Context().Done():
-		return nil, req.Context().Err()
+		return nil, 0, req.Context().Err()
 	case <-time.After(delay):
-		return c.HTTPClient.Do(retry)
+		resp, err = c.HTTPClient.Do(retry)
+		return resp, 1, err
 	}
+}
+
+func retryReason(resp *http.Response, err error) string {
+	if err == nil {
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return "HTTP 429 限流"
+		}
+		return fmt.Sprintf("HTTP %d", resp.StatusCode)
+	}
+	if requestErr, ok := err.(*url.Error); ok {
+		return requestErr.Err.Error()
+	}
+	return err.Error()
 }
 
 func retryDelay(value string) time.Duration {
@@ -185,7 +208,7 @@ func (c *Client) Check(machine string) (*CheckResponse, error) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.do(req, false)
+	resp, _, err := c.do(req, nil)
 	if err != nil {
 		return nil, fmt.Errorf("请求 /api/check 失败: %w", err)
 	}
@@ -212,7 +235,7 @@ func (c *Client) GetManifest(machine string) (*ManifestResponse, error) {
 		return nil, err
 	}
 
-	resp, err := c.do(req, false)
+	resp, _, err := c.do(req, nil)
 	if err != nil {
 		return nil, fmt.Errorf("请求 /api/manifest 失败: %w", err)
 	}
@@ -231,8 +254,8 @@ func (c *Client) GetManifest(machine string) (*ManifestResponse, error) {
 	return &res, nil
 }
 
-// Upload 上传图片与缩略图
-func (c *Client) Upload(params UploadParams) error {
+// Upload 上传图片与缩略图，返回实际重试次数。
+func (c *Client) Upload(params UploadParams) (int, error) {
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 
@@ -245,43 +268,43 @@ func (c *Client) Upload(params UploadParams) error {
 	// 主图文件部分
 	filePart, err := writer.CreateFormFile("file", params.Key)
 	if err != nil {
-		return fmt.Errorf("创建文件表单字段失败: %w", err)
+		return 0, fmt.Errorf("创建文件表单字段失败: %w", err)
 	}
 	if _, err := filePart.Write(params.FileData); err != nil {
-		return fmt.Errorf("写入文件流失败: %w", err)
+		return 0, fmt.Errorf("写入文件流失败: %w", err)
 	}
 
 	// 缩略图文件部分
 	if len(params.ThumbData) > 0 {
 		thumbPart, err := writer.CreateFormFile("thumb", "thumb_"+params.Key)
 		if err != nil {
-			return fmt.Errorf("创建缩略图表单字段失败: %w", err)
+			return 0, fmt.Errorf("创建缩略图表单字段失败: %w", err)
 		}
 		if _, err := thumbPart.Write(params.ThumbData); err != nil {
-			return fmt.Errorf("写入缩略图流失败: %w", err)
+			return 0, fmt.Errorf("写入缩略图流失败: %w", err)
 		}
 	}
 
 	if err := writer.Close(); err != nil {
-		return fmt.Errorf("关闭 multipart 写入流失败: %w", err)
+		return 0, fmt.Errorf("关闭 multipart 写入流失败: %w", err)
 	}
 
 	req, err := c.newRequest("POST", "/api/upload", bytes.NewReader(body.Bytes()))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 
-	resp, err := c.do(req, true)
+	resp, retries, err := c.do(req, &params)
 	if err != nil {
-		return err
+		return retries, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("上传失败 HTTP %d: %s", resp.StatusCode, string(respBody))
+		return retries, fmt.Errorf("上传失败 HTTP %d: %s", resp.StatusCode, string(respBody))
 	}
-	return nil
+	return retries, nil
 }
 
 // Delete 删除远程截图
@@ -298,7 +321,7 @@ func (c *Client) Delete(machine, key string) error {
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.do(req, false)
+	resp, _, err := c.do(req, nil)
 	if err != nil {
 		return fmt.Errorf("请求 /api/file 失败: %w", err)
 	}
@@ -328,7 +351,7 @@ func (c *Client) AckTombstones(machine string, keys []string, refs []TombstoneRe
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.do(req, false)
+	resp, _, err := c.do(req, nil)
 	if err != nil {
 		return nil, fmt.Errorf("请求 /api/tombstones/ack 失败: %w", err)
 	}

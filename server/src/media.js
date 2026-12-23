@@ -31,6 +31,7 @@ async function publishMedia(machine, item, previous, file, thumb, commit) {
       await fs.promises.rename(entry.staged, entry.target);
       entry.changed = true;
     }
+    item.mediaVersion = id;
     await commit();
   } catch (err) {
     for (const entry of files.reverse()) {

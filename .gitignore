@@ -120,5 +120,4 @@ $RECYCLE.BIN/
 # Local-only
 /AGENTS.md
 # .agent/
-update.sh
 /graphify-out/

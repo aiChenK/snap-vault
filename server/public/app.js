@@ -155,8 +155,15 @@
     return `${prefix}/${item.machine}/${encoded}`;
   }
 
-  async function fetchMedia(item, kind, signal) {
-    const res = await fetchWithKey(mediaUrl(item, kind), { signal, cache: 'no-store', redirect: 'error' });
+  function previewVersion(item) {
+    // 旧清单没有媒体版本，首次重传时会换成独立的版本号。
+    return String(item.mediaVersion ?? item.uploadedAt ?? item.mtime ?? item.origMtime);
+  }
+
+  async function fetchMedia(item, kind, { signal, preview = false } = {}) {
+    let url = mediaUrl(item, kind);
+    if (preview) url += `?v=${encodeURIComponent(previewVersion(item))}`;
+    const res = await fetchWithKey(url, { signal, cache: preview ? 'default' : 'no-store', redirect: 'error' });
     if (!res.ok) {
       const error = new Error(`读取截图失败 HTTP ${res.status}`);
       error.status = res.status;
@@ -203,7 +210,7 @@
         const { signal } = itemController;
         const load = async () => {
           try {
-            const blob = await fetchMedia(item, kind, signal);
+            const blob = await fetchMedia(item, kind, { signal, preview: true });
             if (signal.aborted) return;
             const url = URL.createObjectURL(blob);
             urls.set(image, url);
@@ -1029,6 +1036,7 @@
     frame.type = 'button';
     frame.className = 'film-frame';
     frame.dataset.id = id;
+    frame.dataset.version = previewVersion(item);
     frame.setAttribute('role', 'tab');
     frame.title = item.origName || item.key;
 
@@ -1048,7 +1056,7 @@
     return frame;
   }
 
-  // 胶片条：按条目标识复用已有缩略图，仅增删变更帧，避免删图等局部更新时整条重刷
+  // 同名重传后旧帧留在 existing 中，和已删除的帧一起释放。
   function renderFilmstrip() {
     if (!el.filmstrip) return;
 
@@ -1067,7 +1075,7 @@
     const nextFrames = state.items.map((item) => {
       const id = `${item.machine}:${item.key}`;
       const reused = existing.get(id);
-      if (reused) {
+      if (reused && reused.dataset.version === previewVersion(item)) {
         existing.delete(id);
         reused.title = item.origName || item.key;
         return reused;

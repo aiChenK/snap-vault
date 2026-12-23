@@ -9,37 +9,94 @@ permissions:
 
 jobs:
   release:
-    name: Build & publish client binaries
+    name: Publish SnapVault
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: client
+        shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate product version and extract changelog
+        run: node .github/scripts/release-notes.js > "$RUNNER_TEMP/changes.md"
 
       - uses: actions/setup-go@v5
         with:
           go-version-file: client/go.mod
 
-      # tag 推送不会触发 ci.yml，发布前在此跑一遍含端到端的客户端测试
-      # e2e 会拉起 Node 服务端 (server/)，需先安装其依赖
+      # 即使沿用客户端，也要验证它和本次服务端的兼容性。
       - name: Install server deps
         run: npm ci
         working-directory: server
 
-      - name: Test
+      - name: Test client and server compatibility
+        working-directory: client
         run: go test ./...
 
-      - name: Build all platforms
-        run: ./build.sh "$GITHUB_REF_NAME" dist
-
-      - name: Create release and upload artifacts
+      - name: Compare client with the previous published release
+        id: client
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          cd dist
+          releases=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName \
+            --jq '.[].tagName | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))')
+          if grep -Fxq "$GITHUB_REF_NAME" <<< "$releases"; then
+            echo "::error::Release $GITHUB_REF_NAME already exists"
+            exit 1
+          fi
+          previous=$(head -n 1 <<< "$releases")
+          if [[ -n "$previous" ]]; then
+            changes=$(git diff --name-only "refs/tags/$previous" HEAD -- client/ \
+              ':(exclude,glob)client/**/*.md' ':(exclude,glob)client/**/*_test.go' ':(exclude)client/test/')
+            if [[ -z "$changes" ]]; then
+              echo "reuse=$previous" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Build client for all platforms
+        if: steps.client.outputs.reuse == ''
+        working-directory: client
+        run: |
+          ./build.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP/dist"
+          cd "$RUNNER_TEMP/dist"
           sha256sum snap-vault-* > checksums.txt
-          gh release create "$GITHUB_REF_NAME" \
-            --title "$GITHUB_REF_NAME" \
-            --generate-notes \
-            snap-vault-* checksums.txt
+
+      - name: Download unchanged client and checksums
+        if: steps.client.outputs.reuse != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ steps.client.outputs.reuse }}
+        run: |
+          gh release download "$PREVIOUS" --dir "$RUNNER_TEMP/dist" \
+            --pattern 'snap-vault-*' --pattern checksums.txt
+
+      - name: Verify binaries and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ steps.client.outputs.reuse }}
+        run: |
+          cd "$RUNNER_TEMP/dist"
+          version=${GITHUB_REF_NAME#v}
+          if [[ -n "$PREVIOUS" ]]; then
+            # 连续复用时，上一个产品标签可能比二进制的实际版本更新。
+            files=(snap-vault-*-windows-amd64.exe)
+            if [[ ! ${files[0]} =~ ^snap-vault-([0-9]+\.[0-9]+\.[0-9]+)-windows-amd64\.exe$ ]]; then
+              echo "::error::Cannot identify the client version from $PREVIOUS"
+              exit 1
+            fi
+            version=${BASH_REMATCH[1]}
+            echo "桌面客户端沿用 v$version，已安装该版本的用户无需升级。" > ../notes.md
+          else
+            echo "随附桌面客户端 v$version。" > ../notes.md
+          fi
+          echo >> ../notes.md
+          cat ../changes.md >> ../notes.md
+
+          binaries=(snap-vault-"$version"-{darwin,linux}-{amd64,arm64} snap-vault-"$version"-windows-{amd64,arm64}.exe)
+          sha256sum "${binaries[@]}" | diff -u checksums.txt -
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "SnapVault $GITHUB_REF_NAME" --notes-file ../notes.md \
+            "${binaries[@]}" checksums.txt

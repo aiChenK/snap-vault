@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"snap-vault/internal/api"
@@ -332,6 +331,7 @@ func (s *Syncer) uploadFilesConcurrently(files []scan.LocalFile) error {
 	if total == 0 {
 		return nil
 	}
+	batchStart := time.Now()
 
 	workerCount := s.cfg.Workers
 	if workerCount <= 0 {
@@ -351,15 +351,17 @@ func (s *Syncer) uploadFilesConcurrently(files []scan.LocalFile) error {
 	fmt.Printf("[图片转码] 缩略图等级: %s (尺寸 ≤ %dpx, 质量 %d)\n",
 		thumbCfg.Level, thumbCfg.MaxDimension, thumbCfg.Quality)
 
-	var completedCount int64
-	var totalSavedBytes int64
 	var wg sync.WaitGroup
+	var resultsMu sync.Mutex
+	var lastResultAt time.Time
+	var completedCount int
+	var totalSavedBytes int64
 	var failures []error
-	var failuresMu sync.Mutex
 	recordFailure := func(err error) {
-		failuresMu.Lock()
+		resultsMu.Lock()
 		failures = append(failures, err)
-		failuresMu.Unlock()
+		lastResultAt = time.Now()
+		resultsMu.Unlock()
 	}
 
 	for range workerCount {
@@ -368,9 +370,11 @@ func (s *Syncer) uploadFilesConcurrently(files []scan.LocalFile) error {
 			defer wg.Done()
 			for file := range taskCh {
 				// 客户端转码与生成缩略图 (去 EXIF)
+				processStart := time.Now()
 				processed, err := imageproc.ProcessImage(file.OrigPath, thumbCfg)
+				processTime := time.Since(processStart).Round(time.Millisecond)
 				if err != nil {
-					recordFailure(fmt.Errorf("处理图片 %s: %w", file.OrigName, err))
+					recordFailure(fmt.Errorf("处理图片 %s (转码耗时: %v): %w", file.OrigName, processTime, err))
 					continue
 				}
 
@@ -385,34 +389,42 @@ func (s *Syncer) uploadFilesConcurrently(files []scan.LocalFile) error {
 					ThumbData: processed.ThumbData,
 				}
 
-				if err := s.apiClient.Upload(params); err != nil {
-					recordFailure(fmt.Errorf("上传 %s: %w", file.Key, err))
+				uploadStart := time.Now()
+				retries, err := s.apiClient.Upload(params)
+				uploadTime := time.Since(uploadStart).Round(time.Millisecond)
+				timing := fmt.Sprintf("转码耗时: %v, 上传耗时: %v, 重试: %d 次", processTime, uploadTime, retries)
+				if err != nil {
+					recordFailure(fmt.Errorf("上传 %s (%s): %w", file.Key, timing, err))
 					continue
 				}
 
-				idx := atomic.AddInt64(&completedCount, 1)
-				saved := file.OrigSize - int64(len(processed.JpegData))
-				if saved > 0 {
-					atomic.AddInt64(&totalSavedBytes, saved)
-				}
-
-				fmt.Printf("[%d/%d] 上传成功: %s -> %s (原大小: %s, 转码后: %s, 缩略图: %s)\n",
-					idx, total, file.OrigName, file.Key,
+				resultsMu.Lock()
+				completedCount++
+				totalSavedBytes += max(0, file.OrigSize-int64(len(processed.JpegData)))
+				fmt.Printf("[%d/%d] 上传成功: %s -> %s (原大小: %s, 转码后: %s, 缩略图: %s, %s)\n",
+					completedCount, total, file.OrigName, file.Key,
 					formatBytes(file.OrigSize),
 					formatBytes(int64(len(processed.JpegData))),
 					formatBytes(int64(len(processed.ThumbData))),
+					timing,
 				)
+				lastResultAt = time.Now()
+				resultsMu.Unlock()
 			}
 		}()
 	}
 
 	wg.Wait()
+	finishedAt := time.Now()
+	// Wait 也覆盖转码和上传，收尾只从最后一项结果记录完开始计时。
+	timing := fmt.Sprintf("本批耗时: %v, 任务收尾: %v",
+		finishedAt.Sub(batchStart).Round(time.Millisecond), finishedAt.Sub(lastResultAt).Round(time.Microsecond))
 
 	if len(failures) > 0 {
-		fmt.Printf("已上传 %d/%d 张，%d 张待重试。\n", completedCount, total, len(failures))
+		fmt.Printf("已上传 %d/%d 张，%d 张待重试 (%s)。\n", completedCount, total, len(failures), timing)
 		return errors.Join(failures...)
 	}
-	fmt.Printf("✓ 共完成 %d 张截图上传，客户端压缩节省带宽: %s\n", completedCount, formatBytes(totalSavedBytes))
+	fmt.Printf("✓ 共完成 %d 张截图上传，客户端压缩节省带宽: %s (%s)\n", completedCount, formatBytes(totalSavedBytes), timing)
 	return nil
 }
 

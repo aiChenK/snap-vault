@@ -1,83 +1,66 @@
-# SnapVault 客户端 (Go Client)
+# SnapVault 客户端
 
-SnapVault 客户端是一个轻量、零外部运行时依赖的单文件可执行程序，专为游戏玩家与多设备截图用户设计。
+从 [Releases](https://github.com/aiChenK/snap-vault/releases) 下载 Windows、Linux 或 macOS 的单文件客户端，无需安装 Go。x64 选 `amd64`，Apple 芯片及其他 ARM64 设备选 `arm64`，macOS 对应的系统名为 `darwin`。
 
-## 核心设计与特性
+## 首次运行
 
-1. **三分支状态机与 Fast-Path 协议**：
-   - **分支 A (No-op)**：只做状态探测。两端的截图版本摘要一致且服务端没有待确认墓碑时，无需拉取完整清单或上传图片。
-   - **分支 B (Fast-Append)**：已有截图的版本摘要一致且新增截图的修改时间都晚于服务端最新时间时，直接并发转码上传，无需拉取完整清单。
-   - **分支 C (Full-Reconcile)**：版本摘要缺失或不匹配、存在墓碑或无法确认纯追加时，拉取清单对齐。本地删除会同步到服务端回收站，服务端删除只传播到同版本的本地截图。系统回收站不可用时，本地回退到截图目录下的 `.snapvault-trash/`。确认过的墓碑和归档文件由服务端清理，本轮新产生的墓碑保留到下一轮同步。
-   - 文件版本使用虚拟 Key、原始修改时间（秒）和原始大小。同名、同秒且同大小的内容替换无法凭这些字段识别。升级时先暂停涉及同名替换的旧客户端定时同步，再依次升级服务端和桌面客户端。旧客户端按 Key 传播删除，会把与旧墓碑同名的新图移入回收站。桌面客户端升级后再恢复定时同步。
-2. **算力下沉与隐私剥离**：
-   - 原生支持 JPG, PNG, GIF (取首帧), WebP 解码。
-   - 重新编码为 JPEG 质量 85，彻底剥离 EXIF 隐私元数据（如经纬度、设备硬件信息等）。
-   - 本地自动生成高质量等比缩略图（Catmull-Rom 双三次滤波，下采样边缘锐利无模糊），默认 `high` 档位最长边提升至 512px（质量 85），彻底消除 2K/4K/Retina 高分屏下拉伸模糊，极大减轻自托管服务端与 VPS 的 CPU/内存压力。
-3. **缩略图画质等级可配置**：
-   - 支持通过 `config.json` 的 `"thumb_level"` 或 CLI 参数 `-thumb-level` 自定义等级：
-     - `low`: 最长边 256px / 质量 75（轻量省流）
-     - `medium`: 最长边 384px / 质量 80（平衡档）
-     - `high`: 最长边 512px / 质量 85（**默认**，推荐高清）
-     - `ultra`: 最长边 768px / 质量 90（超清原画级）
-   - 兼容配置 `thumb_quality`，支持中文别名（如 `"高清"` / `"超清"`）及数字别名（`1`~`4`）。
-4. **开箱即用首次运行向导 (Onboarding Wizard)**：
-   - 双击或首次无配置文件启动时，自动进入交互式引导。
-   - 自动获取本机 Hostname 并生成唯一防碰撞设备名（如 `desktop-e4b2`）。
-   - 直接按回车即可使用当前目录作为截图源。
-   - 自动保存至 `config.json` 并无缝开启首次同步。
-5. **防闪退设计**：
-   - Windows 环境下双击运行结束时始终提示“按回车键退出”，避免窗口闪退。
-6. **误删安全熔断门槛 (Deletion Circuit Breaker)**：
-   - 分支 C 的双向删除均受熔断保护：待删除数量超过总数 20% 且大于 30 张时，强制要求用户输入 `-force-delete` 参数，防止选错目录或服务端清单异常导致误删云端 / 本地文件。
+按[快速开始](../README.md#快速开始)连接服务端。没有配置文件且命令行未提供全部必填项时，客户端会启动向导。输入服务端地址和密钥，确认截图目录和机器名后，向导保存配置并立即同步。
+
+每次运行同步一次。Windows 默认在退出前等待回车，设置 `CI=true` 可跳过等待。macOS 和 Linux 完成后直接退出。
+
+## 配置与命令行参数
+
+默认读取当前工作目录的 `config.json`。显式传入的命令行参数优先于文件配置。以下是最小配置，密钥以明文保存，请勿分享该文件。
+
+```json
+{
+  "server": "https://gallery.example.com",
+  "key": "替换为服务端的 API_KEY",
+  "machine": "desktop-01",
+  "dir": "D:/Games/Screenshots"
+}
+```
+
+| 命令行 | 配置字段 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `-server` | `server` | 必填 | 服务端根地址，含 `https://` 或 `http://` |
+| `-key` | `key` | 必填 | 服务端 API 密钥 |
+| `-machine` | `machine` | 必填 | 1～64 位英文字母、数字、下划线或连字符。向导可自动生成 |
+| `-dir` | `dir` | 必填 | 截图目录，只扫描第一层。向导中按回车可选当前目录 |
+| `-workers` | `workers` | `2` | 并发上传数，范围 1～8 |
+| `-thumb-level` | `thumb_level` | `high` | [缩略图等级](#缩略图等级) |
+| `-dry-run` | `dry_run` | `false` | 只比对，不上传或删除截图 |
+| `-force-delete` | `force_delete` | `false` | 跳过批量删除保护 |
+| `-config` | — | `config.json` | 指定配置文件路径 |
+
+## 同步与删除
+
+**同一机器名下，本地目录中缺少的截图会被视为已删除。** 更换目录时请先预览。例如，将 Windows 客户端重命名为 `snap-vault.exe`，在配置文件所在目录运行 `.\snap-vault.exe -dry-run`。核对机器名、目录和待删除数量后，再去掉 `-dry-run` 执行同步。
+
+- 客户端先比对**版本摘要**。没有待确认的删除记录且已有截图版本一致时，若无新增则直接结束，若新增截图的修改时间均晚于服务端最新时间则只上传新增部分。其余情况下载完整清单比对。
+- **文件版本**由统一为 `.jpg` 后的文件名、原始修改时间（秒）和原始大小决定。`pic.png` 和 `pic.jpg` 同时存在时只同步一个。同名、同秒且大小相同的替换无法识别。
+- 本地删除会将服务端副本移入回收站。画廊删除会将**同版本的本地截图**移入系统回收站，不可用时移至截图目录下的 `.snapvault-trash/`。客户端确认删除后，服务端清除删除记录和回收文件。
+- 任一方向待删除数量**超过该侧总数的 20% 且超过 30 张**时，同步中止。仅在核对无误后使用 `-force-delete` 放行。
+
+旧客户端可能误删同名的新截图。涉及同名替换时，请按[更新日志](../CHANGELOG.md)中 v1.0.1 的说明安排升级。
+
+## 缩略图等级
+
+| 等级 | `low` | `medium` | `high`（默认） | `ultra` |
+| --- | --- | --- | --- | --- |
+| 最长边上限 | 256 px | 384 px | 512 px | 768 px |
+| JPEG 质量 | 75 | 80 | 85 | 90 |
+
+兼容旧字段 `thumb_quality`、数字别名 `1`～`4` 和中文别名（如 `高清`、`超清`）。等级只影响缩略图，主图始终按质量 85 转为 JPEG，GIF 只取首帧。
 
 ## 编译与打包
 
-客户端为纯 Go 零依赖实现 (CGO 关闭)，任意平台宿主机均可一键交叉编译出全部目标产物。
+安装 Go 1.26+，在 `client/` 下按需选择一条命令。版本号由构建参数注入，未注入时为 `dev`。
 
-### 全平台交叉编译 (Windows / Linux / macOS × amd64 / arm64)
+| 目标 | 命令 |
+| --- | --- |
+| 当前平台 | `go build -ldflags "-s -w -X main.version=v1.1.0" -o bin/snap-vault ./cmd/snap-vault` |
+| 全平台（Bash） | `./build.sh v1.1.0 ./dist` |
+| 全平台（PowerShell） | `.\build.ps1 -Version v1.1.0 -OutputDir ./dist` |
 
-```bash
-# macOS / Linux 终端执行
-./build.sh [版本号] [输出目录]     # 例如: ./build.sh v1.1.0 ./dist
-```
-
-```powershell
-# Windows PowerShell 执行
-.\build.ps1 -Version v1.1.0 -OutputDir ./dist
-```
-
-两条脚本产物完全一致，均输出至 `dist/`。文件名自带版本号（取自版本参数并去掉 `v` 前缀），下表以传入 `v1.1.0` 为例：
-
-| 产物文件 | 目标平台 |
-| :--- | :--- |
-| `snap-vault-1.1.0-windows-amd64.exe` | Windows x64 (主流游戏玩家) |
-| `snap-vault-1.1.0-windows-arm64.exe` | Windows ARM64 (掌机 / 骁龙 X Elite) |
-| `snap-vault-1.1.0-linux-amd64` | Linux x64 |
-| `snap-vault-1.1.0-linux-arm64` | Linux ARM64 (开发板 / ARM 服务器) |
-| `snap-vault-1.1.0-darwin-amd64` | macOS Intel |
-| `snap-vault-1.1.0-darwin-arm64` | macOS Apple Silicon |
-
-### 本地构建 (仅当前宿主平台)
-
-```bash
-go build -ldflags "-s -w -X main.version=v1.0.0" -o bin/snap-vault ./cmd/snap-vault
-```
-
-### 平台行为差异说明
-
-- **Windows**：程序结束时会提示"按回车键退出"，防止双击 exe 运行时窗口闪退 (CI 环境自动跳过)。
-- **macOS / Linux**：程序结束直接退出，不阻塞终端，可安全用于 shell 脚本、cron 定时任务与 CI 流水线。
-
-## 命令行参数一览
-
-| 参数 | 默认值 | 作用说明 |
-| :--- | :--- | :--- |
-| `-server` | 无 | 服务端 API 地址（如 `https://gallery.example.com`） |
-| `-key` | 无 | 服务端 API 密钥 (`X-API-Key`) |
-| `-machine` | 自动生成 | 机器标识符 (用于多设备隔离存储) |
-| `-dir` | 当前目录 | 本地截图文件夹路径 |
-| `-workers` | `2` | 并发上传线程数 (1 ~ 8) |
-| `-thumb-level` | `high` | 缩略图画质等级 (`low`, `medium`, `high`, `ultra`) |
-| `-dry-run` | `false` | 演练模式 (仅对比，不执行上传与删除) |
-| `-force-delete` | `false` | 强制删除 (绕过待删除 > 20% 且 > 30 张的熔断门槛) |
-| `-config` | `config.json` | 配置文件路径 |
+交叉编译生成六个文件，命名为 `snap-vault-<去掉 v 的版本号>-<系统>-<架构>`，Windows 另加 `.exe`。
